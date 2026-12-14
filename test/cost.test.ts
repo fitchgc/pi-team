@@ -74,6 +74,25 @@ test("small flow reports coder and QA cost in completion order", async context =
   });
 });
 
+test("small flow reports each collected cost to onAgentCost", async context => {
+  const deps = await fixture(context, new CostRpc(qa));
+  const reported: Array<{ role: string; cost: AgentCost }> = [];
+  deps.onAgentCost = (role, cost) => reported.push({ role, cost });
+  await runConfiguredFlow(deps, { taskFile });
+  assert.deepEqual(reported, [
+    { role: "coder", cost: coder },
+    { role: "qa", cost: qa },
+  ]);
+});
+
+test("throwing onAgentCost does not break the flow", async context => {
+  const deps = await fixture(context, new CostRpc(qa));
+  deps.onAgentCost = () => { throw new Error("usage reporting failed"); };
+  const summary = await runConfiguredFlow(deps, { taskFile });
+  assert.equal(summary.status, "通过");
+  assert.equal(summary.cost?.totalUsd, coder.costUsd + qa.costUsd);
+});
+
 test("small flow omits cost when the backend has no cost method", async context => {
   const deps = await fixture(context, new FakeRpc());
   const summary = await runConfiguredFlow(deps, { taskFile });

@@ -35,9 +35,12 @@ export interface EngineDeps {
   boardDir: string;
   config: ResolvedConfig;
   onProgress?: ProgressCallback;
+  onAgentCost?: (role: string, cost: AgentCost) => void;
   git?: Git;
   agentDir?: string;
   gate?: (testCommand: string | undefined, cwd: string, timeoutMs?: number) => Promise<GateResult>;
+  stallMs?: number;
+  pollMs?: number;
 }
 
 export interface RunSummary {
@@ -55,10 +58,23 @@ export interface RunSummary {
 
 type RunCost = AgentCost & { role: string; agentId: string };
 
-async function recordCost(rpc: RpcClientLike, costs: RunCost[], role: string, agentId: string): Promise<void> {
+async function recordCost(
+  rpc: RpcClientLike,
+  costs: RunCost[],
+  role: string,
+  agentId: string,
+  onAgentCost?: EngineDeps["onAgentCost"],
+): Promise<void> {
   try {
     const cost = await rpc.cost?.(agentId);
-    if (cost !== undefined) costs.push({ role, agentId, ...cost });
+    if (cost !== undefined) {
+      costs.push({ role, agentId, ...cost });
+      try {
+        onAgentCost?.(role, cost);
+      } catch {
+        return;
+      }
+    }
   } catch {
     return;
   }
@@ -74,7 +90,69 @@ function summarizeCosts(agents: RunCost[], spawned: number): Pick<RunSummary, "c
 }
 
 const agentTimeoutMs = 4 * 60 * 60 * 1000;
+const defaultStallMs = 10 * 60 * 1000;
+const defaultPollMs = 30 * 1000;
 const boardOperations = new Map<string, Promise<void>>();
+
+async function waitForAgent(
+  deps: EngineDeps,
+  agentId: string,
+  opts: { timeoutMs: number; signal?: AbortSignal; settled?: boolean },
+  progress: { runId: string; taskId: string; stage: ProgressStage; activeRole: string; rounds: number; fixRoundsUsed: number; fixBudget: number },
+): Promise<SubagentInfo> {
+  const stallMs = deps.stallMs ?? defaultStallMs;
+  const pollMs = deps.pollMs ?? defaultPollMs;
+  let stopped = false;
+  const stopPolling = new AbortController();
+  let signature: string | undefined;
+  let lastChangeAt = 0;
+  let stalled = false;
+  const poll = async () => {
+    while (!stopped) {
+      await new Promise<void>(resolve => {
+        let timer: ReturnType<typeof setTimeout>;
+        const finish = () => {
+          clearTimeout(timer);
+          opts.signal?.removeEventListener("abort", finish);
+          stopPolling.signal.removeEventListener("abort", finish);
+          resolve();
+        };
+        timer = setTimeout(finish, pollMs);
+        opts.signal?.addEventListener("abort", finish, { once: true });
+        stopPolling.signal.addEventListener("abort", finish, { once: true });
+      });
+      if (stopped || opts.signal?.aborted) return;
+      try {
+        const info = await deps.rpc.get(agentId);
+        if (stopped) return;
+        const next = JSON.stringify([info.status, info.toolUses, info.tokens?.total]);
+        if (info.toolUses > 0 || info.tokens !== undefined) {
+          const now = Date.now();
+          if (signature === undefined || next !== signature) {
+            signature = next;
+            lastChangeAt = now;
+            if (stalled) {
+              stalled = false;
+              deps.onProgress?.(progress);
+            }
+          } else if (!stalled && now - lastChangeAt >= stallMs) {
+            stalled = true;
+            deps.onProgress?.({ ...progress, stalledRole: progress.activeRole, stalledForMs: now - lastChangeAt });
+          }
+        }
+      } catch {
+        // Polling is best effort and must not affect the completion wait.
+      }
+    }
+  };
+  void poll();
+  try {
+    return await deps.rpc.waitForCompletion(agentId, opts);
+  } finally {
+    stopped = true;
+    stopPolling.abort();
+  }
+}
 
 // A local /team stop can interleave with a resumed RPC wait between two filesystem awaits.
 async function withBoard<T>(boardDir: string, operation: () => Promise<T>): Promise<T> {
@@ -368,8 +446,10 @@ export async function runSmallFlow(
         throw error;
       }
       signal?.throwIfAborted();
-      const info = await rpc.waitForCompletion(id, { timeoutMs: agentTimeoutMs, signal });
-      await recordCost(rpc, runCosts, name, info.id);
+      const info = await waitForAgent(deps, id, { timeoutMs: agentTimeoutMs, signal }, {
+        runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
+      });
+      await recordCost(rpc, runCosts, name, info.id, deps.onAgentCost);
       signal?.throwIfAborted();
       await withBoard(boardDir, async () => {
         const current = await requireLock(boardDir, runId);
@@ -638,8 +718,10 @@ export async function runBigFlow(
         throw error;
       }
       signal?.throwIfAborted();
-      const info = await rpc.waitForCompletion(id, { timeoutMs: agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) });
-      await recordCost(rpc, runCosts, name, info.id);
+      const info = await waitForAgent(deps, id, { timeoutMs: agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) }, {
+        runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
+      });
+      await recordCost(rpc, runCosts, name, info.id, deps.onAgentCost);
       signal?.throwIfAborted();
       await withBoard(boardDir, async () => {
         const current = await requireLock(boardDir, runId);

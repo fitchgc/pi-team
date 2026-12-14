@@ -11,14 +11,14 @@ import {
 import { Type } from "typebox";
 import { resolveConfig, type ResolvedConfig } from "../src/config.js";
 import { dispatchTask } from "../src/dispatch.js";
-import { runConfiguredFlow, stopRun, type RunSummary } from "../src/engine.js";
+import { runConfiguredFlow, stopRun, type EngineDeps, type RunSummary } from "../src/engine.js";
 import { initTeam, type InitReport } from "../src/init.js";
 import { formatProgressLines, type RunProgress } from "../src/progress.js";
 import { deliverReport, notify } from "../src/report.js";
 import { resumeFlow } from "../src/resume.js";
 import { formatRolesTable } from "../src/roles.js";
 import { OfficialRpcClient } from "../src/rpc-official.js";
-import { RpcClient, type EventBus, type RpcClientLike } from "../src/rpc.js";
+import { RpcClient, type AgentCost, type EventBus, type RpcClientLike } from "../src/rpc.js";
 import { formatRunStatus, getRunStatus } from "../src/status.js";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -82,6 +82,29 @@ function createRpcClient(config: ResolvedConfig, bus: EventBus): RpcClientLike {
   return config.subagents === "official" ? new OfficialRpcClient(bus) : new RpcClient(bus);
 }
 
+function createAgentCostCallback(pi: ExtensionAPI, config: ResolvedConfig): EngineDeps["onAgentCost"] {
+  return (role: string, cost: AgentCost) => {
+    const appendUsage = (pi as any).appendUsage;
+    if (typeof appendUsage !== "function") return;
+    const configuredModel = config.roles[role as keyof ResolvedConfig["roles"]]?.model;
+    const modelMatch = configuredModel?.match(/^([^/\s]+)\/\S+$/);
+    appendUsage.call(pi, {
+      kind: "subagent",
+      provider: modelMatch?.[1] ?? "unknown",
+      model: role,
+      note: role,
+      usage: {
+        input: cost.inputTokens,
+        output: cost.outputTokens,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: cost.inputTokens + cost.outputTokens,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost.costUsd },
+      },
+    });
+  };
+}
+
 export default function teamExtension(pi: ExtensionAPI): void {
   const agentDir = getAgentDir();
   const skillSourceDir = join(homedir(), "workspace", "custom-skills");
@@ -129,7 +152,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
         ctx.ui.setStatus("pi-team", "dispatching task…");
         try {
           const summary = await dispatchTask(
-            { rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress },
+            {
+              rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
+              onAgentCost: createAgentCostCallback(pi, config),
+            },
             params, signal,
           );
           return { content: [{ type: "text", text: formatRunSummary(summary) }], details: summary };
@@ -181,7 +207,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
             ctx.ui.setStatus("pi-team", `running ${taskFile}…`);
             try {
               const summary = await runConfiguredFlow(
-                { rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress },
+                {
+                  rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
+                  onAgentCost: createAgentCostCallback(pi, config),
+                },
                 { taskFile, signal: ctx.signal },
               );
               sendReport(pi, ctx.mode, formatRunSummary(summary));
@@ -202,7 +231,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
             ctx.ui.setStatus("pi-team", `resuming ${taskFile}…`);
             try {
               const summary = await resumeFlow(
-                { rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress },
+                {
+                  rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
+                  onAgentCost: createAgentCostCallback(pi, config),
+                },
                 { taskFile, signal: ctx.signal },
               );
               sendReport(pi, ctx.mode, formatRunSummary(summary));

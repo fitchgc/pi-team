@@ -35,13 +35,20 @@ function completed(id: string, type: string, result: string): SubagentInfo {
 class FakeRpc {
   readonly qaReplies: string[] = [];
   private readonly roles: string[] = [];
+  waitDelayMs = 0;
+  getInfo?: (id: string, reads: number) => SubagentInfo;
+  private reads = 0;
   async ensureProtocol() { return { version: 2, features: [] }; }
   async spawn(type: string) {
     return { id: String(this.roles.push(type)) };
   }
   async waitForCompletion(id: string) {
+    if (this.waitDelayMs) await new Promise(resolve => setTimeout(resolve, this.waitDelayMs));
     const type = this.roles[Number(id) - 1];
     return completed(id, type, type === "qa" ? this.qaReplies.shift() ?? pass : pass);
+  }
+  async get(id: string) {
+    return this.getInfo?.(id, ++this.reads) ?? { ...completed(id, "coder", pass), toolUses: 0 };
   }
   async stop() { return { settled: true }; }
 }
@@ -60,6 +67,7 @@ async function fixture(context: TestContext, flow: ResolvedConfig["defaultFlow"]
   const deps: EngineDeps = {
     cwd, boardDir, config: config(flow), rpc: rpc as unknown as RpcClientLike,
     onProgress: progress => events.push(progress),
+    stallMs: 15, pollMs: 5,
   };
   return { deps, events, rpc };
 }
@@ -112,4 +120,41 @@ test("formatProgressLines renders the active role and the local gate", () => {
   assert.deepEqual(formatProgressLines({ ...base, stage: "gate" }), [
     "pi-team T-001 — gate", "agent: — · fix 1/3 · round 2",
   ]);
+  assert.match(formatProgressLines({ ...base, stage: "coder", activeRole: "coder", stalledRole: "coder", stalledForMs: 61000 })[2], /^STALLED: coder/);
+});
+
+test("reports a stall after an observed signature stays unchanged", async context => {
+  const { deps, events, rpc } = await fixture(context, "small");
+  rpc.waitDelayMs = 55;
+  rpc.getInfo = (id) => ({ ...completed(id, "coder", pass), toolUses: 1, tokens: { input: 1, output: 1, total: 2 } });
+  await runConfiguredFlow(deps, { taskFile });
+  assert.ok(events.some(event => event.stalledRole === "coder" && (event.stalledForMs ?? 0) >= 15));
+});
+
+test("does not report a stall while the signature keeps changing", async context => {
+  const { deps, events, rpc } = await fixture(context, "small");
+  rpc.waitDelayMs = 55;
+  rpc.getInfo = (id, reads) => ({ ...completed(id, "coder", pass), toolUses: reads,
+    tokens: { input: 1, output: reads, total: reads + 1 } });
+  await runConfiguredFlow(deps, { taskFile });
+  assert.equal(events.some(event => event.stalledRole !== undefined), false);
+});
+
+test("does not report a stall without any progress signal", async context => {
+  const { deps, events, rpc } = await fixture(context, "small");
+  rpc.waitDelayMs = 55;
+  rpc.getInfo = id => ({ ...completed(id, "coder", pass), toolUses: 0, tokens: undefined });
+  await runConfiguredFlow(deps, { taskFile });
+  assert.equal(events.some(event => event.stalledRole !== undefined), false);
+});
+
+test("clears a reported stall when the signature changes", async context => {
+  const { deps, events, rpc } = await fixture(context, "small");
+  rpc.waitDelayMs = 100;
+  rpc.getInfo = (id, reads) => ({ ...completed(id, "coder", pass), toolUses: reads >= 8 ? 2 : 1,
+    tokens: { input: 1, output: 1, total: 2 } });
+  await runConfiguredFlow(deps, { taskFile });
+  const stallIndex = events.findIndex(event => event.stalledRole === "coder");
+  assert.ok(stallIndex >= 0);
+  assert.equal(events[stallIndex + 1]?.stalledRole, undefined);
 });

@@ -21,7 +21,7 @@ v0.2.0 ships the full pipeline: big flow (architect, parallel coders, reviewer, 
 pi install git:github.com/fitchgc/pi-team@v0.2.0
 ```
 
-Requires Pi ≥ 1.1.0 and `@herbertgao/pi-subagents` (the extension drives subagents through its cross-extension RPC bus). The official `pi-subagents` package uses a different RPC protocol (v1); pi-team ships an adapter for it — set `"subagents": "official"` in `.pi/team.json` (HerbertGao stays the default). Live verification of the official backend is still pending.
+Requires Pi ≥ 1.1.0 and `@herbertgao/pi-subagents` (the extension drives subagents through its cross-extension RPC bus). `pi.appendUsage()` is used when available in Pi ≥ 1.8. The official `pi-subagents` package uses a different RPC protocol (v1); pi-team ships an adapter for it — set `"subagents": "official"` in `.pi/team.json` (HerbertGao stays the default). Live verification of the official backend is still pending.
 
 The package is not on npm yet, so `pi install npm:@fitchgc/pi-team` does not work today; install from GitHub as above until it is published.
 
