@@ -1,14 +1,15 @@
 // The registered tool handler requires live verification in the Pi runtime.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import type { ResolvedConfig, RoleDefinition, RoleName } from "../src/config.js";
+import { DEFAULT_CONFIG, type ResolvedConfig, type RoleDefinition, type RoleName } from "../src/config.js";
 import { dispatchTask } from "../src/dispatch.js";
-import { acquireRunLock, releaseRunLock, type EngineDeps } from "../src/engine.js";
+import { acquireRunLock, readRunLock, releaseRunLock, type EngineDeps } from "../src/engine.js";
 import type { RpcClient, SubagentInfo } from "../src/rpc.js";
+import { runSupervised, stopSupervision, supervisedTask } from "../src/supervised-run.js";
 import { allocateTaskId, buildTaskContent, getSection, parseTaskFile } from "../src/taskfile.js";
 
 function config(): ResolvedConfig {
@@ -33,15 +34,22 @@ function completed(id: string, result: string): SubagentInfo {
 
 class FakeRpc {
   readonly roles: string[] = [];
+  readonly stopped: string[] = [];
+  readonly replies: Array<SubagentInfo | Error> = [];
   async ensureProtocol() { return { version: 2, features: [] }; }
   async spawn(type: string) {
     this.roles.push(type);
     return { id: type };
   }
-  async waitForCompletion(id: string) {
+  async waitForCompletion(id: string, opts?: { signal?: AbortSignal }) {
+    opts?.signal?.throwIfAborted();
+    const reply = this.replies.shift();
+    if (reply instanceof Error) throw reply;
+    if (reply) return reply;
     return completed(id, id === "qa" ? "- verdict：通过\n- 证据：测试通过" : "实现已完成");
   }
-  async stop() { return { settled: true }; }
+  async get(id: string) { return { ...completed(id, ""), status: "running" }; }
+  async stop(id: string) { this.stopped.push(id); return { settled: true }; }
 }
 
 async function fixture(context: TestContext) {
@@ -49,6 +57,7 @@ async function fixture(context: TestContext) {
   context.after(() => rm(cwd, { recursive: true, force: true }));
   const rpc = new FakeRpc();
   const resolved = config();
+  resolved.supervisor = { ...DEFAULT_CONFIG.supervisor, backoffMs: 0 };
   const boardDir = join(cwd, resolved.board);
   const deps: EngineDeps = { cwd, boardDir, config: resolved, rpc: rpc as unknown as RpcClient };
   return { deps, boardDir, rpc };
@@ -95,6 +104,97 @@ test("dispatchTask creates the board file and runs the configured small flow", a
   const text = await readFile(join(boardDir, fileName), "utf8");
   assert.equal(getSection(text, "需求"), "Add helper\n处理零值");
   assert.equal(parseTaskFile(fileName, text).status, "通过");
+  assert.match(getSection(text, "监督记录")!, /success: 通过/);
+});
+
+test("dispatch resumes the same file and a failed coder is not mistaken for a completed one", async context => {
+  const { deps, boardDir, rpc } = await fixture(context);
+  rpc.replies.push({ ...completed("coder", ""), status: "failed", error: "network error" });
+  const summary = await dispatchTask(deps, { task: "Add helper" });
+  assert.equal(summary.status, "通过");
+  assert.deepEqual(rpc.roles, ["coder", "coder", "qa"]);
+  assert.deepEqual(await readdir(boardDir), ["T-001-add-helper.md"]);
+  const text = await readFile(join(boardDir, "T-001-add-helper.md"), "utf8");
+  assert.match(getSection(text, "实现记录")!, /实现已完成/);
+  assert.match(getSection(text, "监督记录")!, /retry 1\/3.*network error\n.*success: 通过/);
+});
+
+test("resume retries thrown RPC disconnects at QA, then escalates the newest error", async context => {
+  const { deps, boardDir, rpc } = await fixture(context);
+  const taskFile = "T-001-check.md";
+  await mkdir(boardDir);
+  await writeFile(join(boardDir, taskFile), "# T-001\n- 状态：已中断\n\n## 实现记录\nimplementation complete\n");
+  rpc.replies.push(new Error("subagents RPC disconnected"),
+    { ...completed("qa", ""), status: "failed", error: "malformed input" });
+  const summary = await runSupervised(deps, { taskFile, resume: true });
+  assert.deepEqual(rpc.roles, ["qa", "qa"]);
+  assert.equal(summary.escalated, true);
+  assert.match(summary.escalationReason!, /malformed input/);
+  const text = await readFile(join(boardDir, taskFile), "utf8");
+  assert.match(getSection(text, "监督记录")!, /retry 1\/3.*RPC disconnected\n.*escalated: .*malformed input/);
+});
+
+test("manual supervised resume does not skip coding when the record only contains failures", async context => {
+  const { deps, boardDir, rpc } = await fixture(context);
+  const taskFile = "T-001-check.md";
+  await mkdir(boardDir);
+  await writeFile(join(boardDir, taskFile), "# T-001\n- 状态：已中断\n\n## 实现记录\ncoder agent failed: bad config\n");
+  const summary = await runSupervised(deps, { taskFile, resume: true });
+  assert.equal(summary.status, "通过");
+  assert.deepEqual(rpc.roles, ["coder", "qa"]);
+});
+
+test("stall abort stops the child, releases the lock and resumes from the board", { timeout: 5000 }, async context => {
+  const { deps, boardDir, rpc } = await fixture(context);
+  deps.pollMs = 1;
+  deps.stallMs = 0;
+  deps.config.supervisor!.stallGraceMs = 1;
+  const complete = rpc.waitForCompletion.bind(rpc);
+  rpc.waitForCompletion = async (id, opts) => {
+    if (rpc.roles.length === 1) {
+      await new Promise<void>(resolve => opts!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return complete(id, opts);
+  };
+  const summary = await dispatchTask(deps, { task: "Add helper" });
+  assert.equal(summary.status, "通过");
+  assert.deepEqual(rpc.stopped, ["coder"]);
+  assert.deepEqual(rpc.roles, ["coder", "coder", "qa"]);
+  assert.equal(await readRunLock(boardDir), undefined);
+  const text = await readFile(join(boardDir, "T-001-add-helper.md"), "utf8");
+  assert.match(getSection(text, "监督记录")!, /retry 1\/3.*coder stalled/);
+});
+
+test("stop during backoff cancels supervision even without an engine lock", { timeout: 5000 }, async context => {
+  const { deps, boardDir, rpc } = await fixture(context);
+  deps.config.supervisor!.backoffMs = 60_000;
+  const taskFile = "T-001-check.md";
+  await mkdir(boardDir);
+  await writeFile(join(boardDir, taskFile), "# T-001\n- 状态：待实现\n");
+  rpc.replies.push(new Error("waiting for subagent timed out: coder"));
+  const running = runSupervised(deps, { taskFile });
+  context.after(() => { stopSupervision(boardDir); });
+  while (!(await readFile(join(boardDir, taskFile), "utf8")).includes("retry 1/3")) {
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  assert.equal(await readRunLock(boardDir), undefined);
+  assert.equal(supervisedTask(boardDir), taskFile);
+  await assert.rejects(runSupervised(deps, { taskFile }), /another run is active/);
+  assert.equal(stopSupervision(boardDir), taskFile);
+  await assert.rejects(running, { name: "AbortError" });
+  assert.equal(supervisedTask(boardDir), undefined);
+  assert.deepEqual(rpc.roles, ["coder"]);
+});
+
+test("disabled dispatch keeps the original interruption and writes no supervisor history", async context => {
+  const { deps, boardDir, rpc } = await fixture(context);
+  deps.config.supervisor!.enabled = false;
+  rpc.replies.push({ ...completed("coder", ""), status: "failed", error: "ECONNRESET" });
+  const summary = await dispatchTask(deps, { task: "Add helper" });
+  assert.equal(summary.status, "已中断");
+  assert.equal(summary.escalated, false);
+  assert.deepEqual(rpc.roles, ["coder"]);
+  assert.equal(getSection(await readFile(join(boardDir, "T-001-add-helper.md"), "utf8"), "监督记录"), undefined);
 });
 
 test("dispatchTask leaves the new task pending when another run owns the lock", async context => {

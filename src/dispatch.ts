@@ -1,7 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { runConfiguredFlow, type EngineDeps, type RunSummary } from "./engine.js";
+import type { EngineDeps, RunSummary } from "./engine.js";
+import { runSupervised } from "./supervised-run.js";
 import { allocateTaskId, buildTaskContent, parseTaskFile } from "./taskfile.js";
 
 export interface DispatchInput {
@@ -23,5 +24,5 @@ export async function dispatchTask(
   }
   await mkdir(boardDir, { recursive: true });
   await writeFile(join(boardDir, fileName), content, { encoding: "utf8", flag: "wx" });
-  return await runConfiguredFlow(deps, { taskFile: fileName, signal });
+  return await runSupervised(deps, { taskFile: fileName, signal });
 }

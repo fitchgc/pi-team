@@ -33,12 +33,36 @@ The package is not on npm yet, so `pi install npm:@fitchgc/pi-team` does not wor
 /team run <task-file>   # run the pipeline: architect -> coder -> gate -> QA -> reviewer
 /team status   # show the active run: stages, active agents, fix budget left
 /team resume <task-file>  # resume an interrupted run where it stopped
+/team stop     # cancel the active attempt or a pending auto-resume
 ```
+
+`/team run`, `/team resume`, and `team_dispatch` supervise the same task file until it passes, needs human attention, or runs out of retries. Keep Pi open: supervision runs in the extension process, not a daemon. After restarting Pi, use `/team resume` for an interrupted task.
 
 ## Configure per project
 
 `.pi/team.json` selects which roles the project uses and overrides each role's model, prompt, skills, tools, and turn limit. A hand-edited `.pi/agents/<role>.md` always wins over the JSON. See `team.schema.json` for the full schema.
 
+The supervisor is on by default. These are the defaults in `.pi/team.json`:
+
+```json
+{
+  "supervisor": {
+    "enabled": true,
+    "maxRetries": 3,
+    "backoffMs": 5000,
+    "stallGraceMs": 600000
+  }
+}
+```
+
+Set `"supervisor": { "enabled": false }` for the original single-attempt behavior. `maxRetries` (0–10) counts automatic resumes, not the first attempt. The delay doubles (5s, 10s, 20s by default). Both durations are nonnegative integer milliseconds; timers cap at 2,147,483,647 ms.
+
+- **Retry:** `已中断` with a recognized network failure (e.g. `ECONNRESET`, DNS, failed fetch), npm cache miss or offline package, rate limit (429), gateway/service outage (502–504), child crash or timeout, or RPC disconnect/timeout. Only the current failure is classified, not earlier errors or task instructions.
+- **Recover a stall:** after 10 minutes without a change to the reported progress signature, the widget shows `STALLED`. Progress clears the grace timer. If the stall lasts another 10 minutes by default, the supervisor aborts the attempt, lets the engine stop its children and release the lock, then resumes from the board using the same retry budget.
+- **Stop:** `通过` is final. `打回` after the fix budget is exhausted, other rejections, configuration/permission errors and unknown interruptions escalate without auto-resume. `/team stop` and caller cancellation never trigger a retry.
+
 ## Status
+
+`/team status` shows the active attempt or a supervisor waiting between attempts. Automatic retries are silent; the task's `## 监督记录` section records the reason, delay and terminal outcome. Pi notifies you only on success, escalation or exhausted retries. Fix rounds are separate from supervisor retries; each resume uses the existing flow's fresh fix budget.
 
 v0.2.0: big flow (architect, parallel coders, reviewer, security auditor), `/team status`, `/team resume`, progress widget, `team_dispatch` tool, and cost accounting on the official backend. npm publish is still pending.

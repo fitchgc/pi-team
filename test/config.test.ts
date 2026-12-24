@@ -49,6 +49,18 @@ test("subagents defaults to herbertgao and accepts only a supported backend", ()
   assert.throws(() => parseTeamConfig('{"subagents":"other"}'), /subagents must be one of/);
 });
 
+test("supervisor defaults are enabled and nested project fields override global settings", async context => {
+  const { opts, put, resolve } = await fixture(context);
+  assert.deepEqual(parseTeamConfig("{}").supervisor, {
+    enabled: true, maxRetries: 3, backoffMs: 5_000, stallGraceMs: 600_000,
+  });
+  await put(join(opts.agentDir, "team.json"), '{"supervisor":{"maxRetries":1,"backoffMs":40}}');
+  await put(join(opts.projectDir, ".pi", "team.json"), '{"supervisor":{"enabled":false,"backoffMs":0}}');
+  assert.deepEqual((await resolve()).supervisor, {
+    enabled: false, maxRetries: 1, backoffMs: 0, stallGraceMs: 600_000,
+  });
+});
+
 test("invalid Team config is rejected", () => {
   assert.throws(() => parseTeamConfig("{"), SyntaxError);
   assert.throws(() => parseTeamConfig('{"version":2}'), /unsupported team\.json version/);
@@ -56,6 +68,8 @@ test("invalid Team config is rejected", () => {
     { unexpected: true }, { roles: { dispatcher: {} } }, { roles: { constructor: {} } },
     { fixBudget: 99 }, { fixBudget: -1 }, { fixBudget: 1.5 }, { board: " " },
     { defaultFlow: "large" }, { securityAudit: { trigger: "sometimes" } }, { $schema: 4 },
+    ...[false, null, { enabled: 1 }, { retries: 1 }, { maxRetries: -1 }, { maxRetries: 1.5 },
+      { maxRetries: 11 }, { backoffMs: -1 }, { stallGraceMs: 2_147_483_648 }].map(supervisor => ({ supervisor })),
     ...[
       { thinking: "extreme" }, { maxTurns: 0 }, { enabled: "false" }, { model: "" },
       { skills: [""] }, { tools: [42] },

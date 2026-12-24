@@ -11,15 +11,15 @@ import {
 import { Type } from "typebox";
 import { resolveConfig, type ResolvedConfig } from "../src/config.js";
 import { dispatchTask } from "../src/dispatch.js";
-import { runConfiguredFlow, stopRun, type EngineDeps, type RunSummary } from "../src/engine.js";
+import { stopRun, type EngineDeps, type RunSummary } from "../src/engine.js";
 import { initTeam, type InitReport } from "../src/init.js";
 import { formatProgressLines, type RunProgress } from "../src/progress.js";
 import { deliverReport, notify } from "../src/report.js";
-import { resumeFlow } from "../src/resume.js";
 import { formatRolesTable } from "../src/roles.js";
 import { OfficialRpcClient } from "../src/rpc-official.js";
 import { RpcClient, type AgentCost, type EventBus, type RpcClientLike } from "../src/rpc.js";
 import { formatRunStatus, getRunStatus } from "../src/status.js";
+import { runSupervised, stopSupervision, supervisedTask } from "../src/supervised-run.js";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const usage = "Usage: /team init | roles | run <task-file> | resume <task-file> | status | stop";
@@ -76,6 +76,14 @@ function formatRunSummary(summary: RunSummary): string {
     lines.push(`cost: $${totalUsd.toFixed(4)} total${breakdown}${partial ? " (partial)" : ""}`);
   }
   return lines.join("\n");
+}
+
+function notifyOutcome(
+  ctx: Pick<ExtensionCommandContext, "mode" | "ui">, config: ResolvedConfig, summary: RunSummary,
+): void {
+  if (config.supervisor?.enabled === false || ctx.mode === "print") return;
+  const outcome = summary.escalated ? `escalated: ${summary.escalationReason}` : "success: 通过";
+  notify(ctx.mode, ctx.ui, `pi-team ${summary.taskId} ${outcome}`, summary.escalated ? "warning" : "info");
 }
 
 function createRpcClient(config: ResolvedConfig, bus: EventBus): RpcClientLike {
@@ -158,7 +166,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
             },
             params, signal,
           );
+          notifyOutcome(ctx, config, summary);
           return { content: [{ type: "text", text: formatRunSummary(summary) }], details: summary };
+        } catch (error) {
+          if (config.supervisor?.enabled && !signal?.aborted && error instanceof Error && error.name !== "AbortError") {
+            notify(ctx.mode, ctx.ui, `pi-team dispatch failed: ${error.message}`, "error");
+          }
+          throw error;
         } finally {
           ctx.ui.setStatus("pi-team", undefined);
           if (ctx.mode === "tui") ctx.ui.setWidget("pi-team", undefined);
@@ -196,48 +210,26 @@ export default function teamExtension(pi: ExtensionAPI): void {
             notify(ctx.mode, ctx.ui, "pi-team roles listed", "info");
             return;
           }
-          case "run": {
-            if (!taskFile) {
-              notify(ctx.mode, ctx.ui, "Usage: /team run <task-file>", "error");
-              return;
-            }
-            const config = await resolveConfig(opts);
-            const boardDir = join(ctx.cwd, config.board);
-            const rpc = createRpcClient(config, bus);
-            ctx.ui.setStatus("pi-team", `running ${taskFile}…`);
-            try {
-              const summary = await runConfiguredFlow(
-                {
-                  rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
-                  onAgentCost: createAgentCostCallback(pi, config),
-                },
-                { taskFile, signal: ctx.signal },
-              );
-              sendReport(pi, ctx.mode, formatRunSummary(summary));
-            } finally {
-              ctx.ui.setStatus("pi-team", undefined);
-              if (ctx.mode === "tui") ctx.ui.setWidget("pi-team", undefined);
-            }
-            return;
-          }
+          case "run":
           case "resume": {
             if (!taskFile) {
-              notify(ctx.mode, ctx.ui, "Usage: /team resume <task-file>", "error");
+              notify(ctx.mode, ctx.ui, `Usage: /team ${sub} <task-file>`, "error");
               return;
             }
             const config = await resolveConfig(opts);
             const boardDir = join(ctx.cwd, config.board);
             const rpc = createRpcClient(config, bus);
-            ctx.ui.setStatus("pi-team", `resuming ${taskFile}…`);
+            ctx.ui.setStatus("pi-team", `${sub === "resume" ? "resuming" : "running"} ${taskFile}…`);
             try {
-              const summary = await resumeFlow(
+              const summary = await runSupervised(
                 {
                   rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
                   onAgentCost: createAgentCostCallback(pi, config),
                 },
-                { taskFile, signal: ctx.signal },
+                { taskFile, signal: ctx.signal, resume: sub === "resume" },
               );
               sendReport(pi, ctx.mode, formatRunSummary(summary));
+              notifyOutcome(ctx, config, summary);
             } finally {
               ctx.ui.setStatus("pi-team", undefined);
               if (ctx.mode === "tui") ctx.ui.setWidget("pi-team", undefined);
@@ -246,9 +238,11 @@ export default function teamExtension(pi: ExtensionAPI): void {
           }
           case "status": {
             const config = await resolveConfig(opts);
-            const status = await getRunStatus({ boardDir: join(ctx.cwd, config.board), config });
+            const boardDir = join(ctx.cwd, config.board);
+            const status = await getRunStatus({ boardDir, config });
             if (status === undefined) {
-              notify(ctx.mode, ctx.ui, "no pi-team run is active", "info");
+              const pending = supervisedTask(boardDir);
+              notify(ctx.mode, ctx.ui, pending ? `supervising ${pending} between attempts` : "no pi-team run is active", "info");
             } else {
               sendReport(pi, ctx.mode, formatRunStatus(status));
             }
@@ -256,19 +250,24 @@ export default function teamExtension(pi: ExtensionAPI): void {
           }
           case "stop": {
             const config = await resolveConfig(opts);
+            const boardDir = join(ctx.cwd, config.board);
+            const pending = stopSupervision(boardDir);
             const result = await stopRun({
               rpc: createRpcClient(config, bus),
               cwd: ctx.cwd,
-              boardDir: join(ctx.cwd, config.board),
+              boardDir,
               config,
             });
-            notify(ctx.mode, ctx.ui, result.stopped ? `stopped run ${result.runId}` : "no pi-team run is active", "info");
+            const message = result.stopped ? `stopped run ${result.runId}`
+              : pending ? `stopped supervision of ${pending}` : "no pi-team run is active";
+            notify(ctx.mode, ctx.ui, message, "info");
             return;
           }
           default:
             notify(ctx.mode, ctx.ui, usage, "info");
         }
       } catch (error) {
+        if (ctx.signal?.aborted || (error instanceof Error && error.name === "AbortError")) return;
         const message = error instanceof Error ? error.message : String(error);
         notify(ctx.mode, ctx.ui, `pi-team ${sub} failed: ${message}`, "error");
       }

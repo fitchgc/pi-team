@@ -22,6 +22,13 @@ export interface RoleOverride {
   thinking?: ThinkingLevel;
 }
 
+export interface SupervisorConfig {
+  enabled: boolean;
+  maxRetries: number;
+  backoffMs: number;
+  stallGraceMs: number;
+}
+
 export interface TeamConfig {
   version: 1;
   subagents: "herbertgao" | "official";
@@ -29,6 +36,7 @@ export interface TeamConfig {
   dispatcherModel?: string;
   fixBudget: number;
   defaultFlow: "small" | "big";
+  supervisor: SupervisorConfig;
   securityAudit: { trigger: "label" | "always" | "never"; label: string };
   roles: Record<string, RoleOverride>;
 }
@@ -59,6 +67,7 @@ export interface ResolvedConfig {
   dispatcherModel?: string;
   fixBudget: number;
   defaultFlow: "small" | "big";
+  supervisor?: SupervisorConfig;
   securityAudit: { trigger: "label" | "always" | "never"; label: string };
   roles: Record<RoleName, RoleDefinition>;
 }
@@ -70,6 +79,7 @@ export const DEFAULT_CONFIG: TeamConfig = {
   dispatcherModel: "llmapi/gpt-6.2-sol",
   fixBudget: 2,
   defaultFlow: "small",
+  supervisor: { enabled: true, maxRetries: 3, backoffMs: 5_000, stallGraceMs: 600_000 },
   securityAudit: { trigger: "label", label: "security-sensitive" },
   roles: {
     planner: {
@@ -197,7 +207,8 @@ export function renderAgentFile(def: RoleDefinition): string {
   return [...lines, "---", "", GENERATED_MARKER, "", def.prompt].join("\n");
 }
 
-type ConfigLayer = Partial<Omit<TeamConfig, "securityAudit" | "roles">> & {
+type ConfigLayer = Partial<Omit<TeamConfig, "securityAudit" | "roles" | "supervisor">> & {
+  supervisor?: Partial<SupervisorConfig>;
   securityAudit?: Partial<TeamConfig["securityAudit"]>;
   roles?: TeamConfig["roles"];
 };
@@ -281,6 +292,21 @@ function parseLayer(text: string): ConfigLayer {
       case "defaultFlow":
         layer.defaultFlow = choice(value, ["small", "big"] as const, key);
         break;
+      case "supervisor": {
+        const supervisor: Partial<SupervisorConfig> = {};
+        for (const [field, entry] of Object.entries(record(value, key))) {
+          if (field === "enabled") {
+            if (typeof entry !== "boolean") throw new Error("supervisor.enabled must be a boolean");
+            supervisor.enabled = entry;
+          } else if (field === "maxRetries" || field === "backoffMs" || field === "stallGraceMs") {
+            supervisor[field] = integer(entry, `supervisor.${field}`, 0, field === "maxRetries" ? 10 : 2_147_483_647);
+          } else {
+            throw new Error(`unknown supervisor field: ${field}`);
+          }
+        }
+        layer.supervisor = supervisor;
+        break;
+      }
       case "securityAudit": {
         const audit: Partial<TeamConfig["securityAudit"]> = {};
         for (const [field, entry] of Object.entries(record(value, key))) {
@@ -316,7 +342,7 @@ function definedFields<Value extends object>(value: Value): Partial<Value> {
 }
 
 function mergeLayer(base: TeamConfig, over: ConfigLayer): TeamConfig {
-  const { roles, securityAudit, ...scalars } = over;
+  const { roles, securityAudit, supervisor, ...scalars } = over;
   const mergedRoles = Object.fromEntries(
     [...new Set([...Object.keys(base.roles), ...Object.keys(roles ?? {})])].map(name => [
       name,
@@ -326,6 +352,7 @@ function mergeLayer(base: TeamConfig, over: ConfigLayer): TeamConfig {
   return {
     ...base,
     ...definedFields(scalars),
+    supervisor: { ...base.supervisor, ...definedFields(supervisor ?? {}) },
     securityAudit: { ...base.securityAudit, ...definedFields(securityAudit ?? {}) },
     roles: mergedRoles,
   };
@@ -421,9 +448,9 @@ export async function resolveConfig(opts: {
     roles[name] = role;
   }
 
-  const { subagents, board, dispatcherModel, fixBudget, defaultFlow, securityAudit } = config;
+  const { subagents, board, dispatcherModel, fixBudget, defaultFlow, securityAudit, supervisor } = config;
   return {
-    subagents, board, fixBudget, defaultFlow, securityAudit, roles,
+    subagents, board, fixBudget, defaultFlow, securityAudit, supervisor, roles,
     ...(dispatcherModel === undefined ? {} : { dispatcherModel }),
   };
 }

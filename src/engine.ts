@@ -313,6 +313,14 @@ export async function updateTaskFile(
   return text;
 }
 
+export function updateIdleTaskFile(boardDir: string, filename: string, mutate: (text: string) => string): Promise<string> {
+  return withBoard(boardDir, async () => {
+    const lock = await loadLock(boardDir);
+    if (lock) throw new Error(`another run is active: ${lock.runId} for task ${lock.taskId}`);
+    return updateTaskFile(boardDir, filename, mutate);
+  });
+}
+
 function appendRecord(text: string, entry: string): string {
   const existing = getSection(text, "实现记录");
   return updateSection(text, "实现记录", existing ? `${existing}\n${entry}` : entry);

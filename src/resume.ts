@@ -18,7 +18,7 @@ export function deriveStartStage(task: TaskFile, text: string, config: ResolvedC
 
 export async function resumeFlow(
   deps: EngineDeps,
-  opts: { taskFile: string; signal?: AbortSignal },
+  opts: { taskFile: string; signal?: AbortSignal; retryCoder?: boolean },
 ): Promise<RunSummary> {
   const text = await readFile(await taskPath(deps.boardDir, opts.taskFile), "utf8");
   const task = parseTaskFile(opts.taskFile, text);
@@ -37,6 +37,7 @@ export async function resumeFlow(
       reviewer: { ...config.roles.reviewer, enabled: false },
     },
   };
-  const startAt = deriveStartStage(task, text, stageConfig);
-  return runConfiguredFlow({ ...deps, config }, { ...opts, startAt });
+  const stage = deriveStartStage(task, text, stageConfig);
+  const startAt = opts.retryCoder && stage !== "architect" ? "coder" : stage;
+  return runConfiguredFlow({ ...deps, config }, { taskFile: opts.taskFile, signal: opts.signal, startAt });
 }
