@@ -34,7 +34,8 @@ function fixture() {
 
 test("only known transient failures are retryable", () => {
   for (const error of ["network error", "fetch failed", "EAI_AGAIN", "npm ERR! code ENOTCACHED", "npm cache miss",
-    "HTTP 429", "rate limited", "child agent crashed", "waiting for subagent timed out: 4", "subagents RPC disconnected"]) {
+    "HTTP 429", "rate limited", "child agent crashed", "waiting for subagent timed out: 4", "subagents RPC disconnected",
+    "Error: Error reading response: malformed server-sent event JSON."]) {
     assert.equal(classifyInterruption(error), "transient", error);
   }
   for (const error of ["", "unknown", "coder agent failed: (no error)", "unsupported pi-subagents protocol version 3",

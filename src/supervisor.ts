@@ -12,6 +12,9 @@ const transientPatterns = [
   /\b(?:rate[-_ ]?limit(?:ed|ing|_exceeded)?|too many requests|(?:HTTP|status(?: code)?)[: ]+(?:429|502|503|504))\b/i,
   /\b(?:rpc|subagent|agent|child(?: process)?|request)\b[ :]*(?:connection )?(?:disconnect(?:ed)?|closed|crash(?:ed)?|timed out|timeout|exited unexpectedly)\b/i,
   /\b(?:SIGKILL|SIGSEGV|lost connection to (?:the )?rpc)\b/i,
+  // Relay/gateway stream corruption: Pi's own retry whitelist omits this
+  // OpenAI SDK error, so the run stops instead of auto-retrying.
+  /\bmalformed server-sent event\b/i,
   /(?:^|: )(?:crash(?:ed)?|timed out|timeout)(?:$|:| after )/i,
 ];
 
