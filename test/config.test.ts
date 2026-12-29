@@ -24,6 +24,18 @@ async function fixture(context: TestContext) {
   return { root, opts, put, resolve: () => resolveConfig(opts) };
 }
 
+test("budget resolves default warnings and validates thresholds", async context => {
+  const { put, opts, resolve } = await fixture(context);
+  await put(join(opts.projectDir, ".pi", "team.json"), JSON.stringify({ budget: { perTaskUsd: 2 } }));
+  assert.deepEqual((await resolve()).budget, { perTaskUsd: 2, warnAt: [0.7, 0.85] });
+  for (const budget of [{}, null, { perTaskUsd: 0 }, { perTaskUsd: -1 }, { perTaskUsd: "1" },
+    { perTaskUsd: 1, other: true }, ...[null, 1, [1, 0], [0.5, 0.5], [-1], [2], ["0.5"]].map(warnAt => ({ perTaskUsd: 1, warnAt }))]) {
+    assert.throws(() => parseTeamConfig(JSON.stringify({ budget })), /budget/);
+  }
+  const budget = { perTaskUsd: 0.1, warnAt: [0, 1] };
+  assert.deepEqual(parseTeamConfig(JSON.stringify({ budget })).budget, budget);
+});
+
 test("Team config defaults serialize with the schema first and six explicit models", () => {
   const models = Object.fromEntries(Object.entries(DEFAULT_CONFIG.roles).map(([name, role]) => [name, role.model]));
   assert.deepEqual(models, {

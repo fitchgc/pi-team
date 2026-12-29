@@ -12,6 +12,8 @@ import { Type } from "typebox";
 import { resolveConfig, type ResolvedConfig } from "../src/config.js";
 import { dispatchTask } from "../src/dispatch.js";
 import { stopRun, type EngineDeps, type RunSummary } from "../src/engine.js";
+import { evaluate } from "../src/eval.js";
+import { inbox } from "../src/inbox.js";
 import { initTeam, type InitReport } from "../src/init.js";
 import { formatProgressLines, type RunProgress } from "../src/progress.js";
 import { deliverReport, notify } from "../src/report.js";
@@ -22,8 +24,10 @@ import { formatRunStatus, getRunStatus } from "../src/status.js";
 import { runSupervised, stopSupervision, supervisedTask } from "../src/supervised-run.js";
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const usage = "Usage: /team init | roles | run <task-file> | resume <task-file> | status | stop";
+const usage = "Usage: /team init | roles | inbox | eval [N] | run <task-file> | resume <task-file> | status | stop";
 const completions = [
+  { value: "inbox", label: "inbox", description: "List board tasks needing attention first" },
+  { value: "eval", label: "eval", description: "Replay QA and reviewer on completed tasks" },
   { value: "init", label: "init", description: "Create the project board, agents, and skills" },
   { value: "roles", label: "roles", description: "Show the effective role definitions" },
   { value: "run", label: "run", description: "Run the team on a task file" },
@@ -81,7 +85,7 @@ function formatRunSummary(summary: RunSummary): string {
 function notifyOutcome(
   ctx: Pick<ExtensionCommandContext, "mode" | "ui">, config: ResolvedConfig, summary: RunSummary,
 ): void {
-  if (config.supervisor?.enabled === false || ctx.mode === "print") return;
+  if (ctx.mode === "print" || (config.supervisor?.enabled === false && !summary.escalationReason?.startsWith("预算熔断"))) return;
   const outcome = summary.escalated ? `escalated: ${summary.escalationReason}` : "success: 通过";
   notify(ctx.mode, ctx.ui, `pi-team ${summary.taskId} ${outcome}`, summary.escalated ? "warning" : "info");
 }
@@ -163,6 +167,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
             {
               rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
               onAgentCost: createAgentCostCallback(pi, config),
+              onBudgetWarning: message => notify(ctx.mode, ctx.ui, message, "warning"),
             },
             params, signal,
           );
@@ -185,10 +190,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("team", {
-    description: "Multi-role coding team: init | roles | run <task-file> | resume <task-file> | status | stop",
+    description: `Multi-role coding team. ${usage}`,
     getArgumentCompletions,
     async handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
-      const [sub, taskFile] = args.trim().split(/\s+/).filter(Boolean);
+      const [sub, taskFile, extra] = args.trim().split(/\s+/).filter(Boolean);
       const opts = { projectDir: ctx.cwd, packageDir, agentDir };
       const updateProgress = (progress: RunProgress) => {
         ctx.ui.setStatus("pi-team", `running ${taskFile}… ${progress.stage}`);
@@ -198,6 +203,20 @@ export default function teamExtension(pi: ExtensionAPI): void {
       };
       try {
         switch (sub) {
+          case "inbox":
+          case "eval": {
+            const config = await resolveConfig(opts);
+            const boardDir = join(ctx.cwd, config.board);
+            if (sub === "inbox") sendReport(pi, ctx.mode, await inbox(boardDir));
+            else {
+              if (extra || (taskFile && !/^\d+$/.test(taskFile))) throw new Error("Usage: /team eval [N]");
+              sendReport(pi, ctx.mode, await evaluate({
+                rpc: createRpcClient(config, bus), cwd: ctx.cwd, boardDir, config,
+                onAgentCost: createAgentCostCallback(pi, config),
+              }, taskFile ? Number(taskFile) : undefined, ctx.signal));
+            }
+            return;
+          }
           case "init": {
             const report = await initTeam({ ...opts, skillSourceDir, configDirName: CONFIG_DIR_NAME });
             sendReport(pi, ctx.mode, formatInitReport(report));
@@ -225,6 +244,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
                 {
                   rpc, cwd: ctx.cwd, boardDir, config, agentDir, onProgress: updateProgress,
                   onAgentCost: createAgentCostCallback(pi, config),
+                  onBudgetWarning: message => notify(ctx.mode, ctx.ui, message, "warning"),
                 },
                 { taskFile, signal: ctx.signal, resume: sub === "resume" },
               );

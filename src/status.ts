@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 
 import type { ResolvedConfig } from "./config.js";
-import { findTaskFile, readRunLock } from "./engine.js";
+import { findTaskFile, readRunLock, taskPath } from "./engine.js";
 import { getSection, parseTaskFile, type TaskFile } from "./taskfile.js";
 
 const stageNames = ["architect", "coder", "qa", "reviewer", "security-auditor"] as const;
@@ -13,6 +12,7 @@ export interface RunStatus {
   taskTitle?: string;
   startedAt: number;
   taskStatus?: string;
+  queued?: number;
   stages: Record<(typeof stageNames)[number], boolean>;
   activeAgents: Array<{ id: string; role: string }>;
   fixBudgetTotal: number;
@@ -27,9 +27,9 @@ export async function getRunStatus(
 
   let task: TaskFile | undefined;
   try {
-    const filename = await findTaskFile(boardDir, lock.taskId);
+    const filename = lock.taskFile ?? await findTaskFile(boardDir, lock.taskId);
     if (filename !== undefined) {
-      const text = await readFile(join(boardDir, filename), "utf8");
+      const text = await readFile(await taskPath(boardDir, filename), "utf8");
       task = parseTaskFile(filename, text);
     }
   } catch (error) {
@@ -56,6 +56,7 @@ export async function getRunStatus(
       "security-auditor": Boolean(getSection(text, "安全审计")),
     },
     activeAgents,
+    ...(lock.queued && { queued: lock.queued }),
     fixBudgetTotal: config.fixBudget,
     fixBudgetRemaining: Math.max(0, config.fixBudget - (lock.fixRoundsUsed ?? 0)),
   };
@@ -74,6 +75,7 @@ export function formatRunStatus(status: RunStatus, now = Date.now()): string {
     `status: ${status.taskStatus ?? "unknown"}`,
     `stages: ${stages.join(", ")}`,
     `active: ${active.join(", ") || "none (between stages)"}`,
+    ...(status.queued ? [`排队中：${status.queued}`] : []),
     `fix budget: ${status.fixBudgetRemaining} of ${status.fixBudgetTotal} remaining`,
   ].join("\n");
 }

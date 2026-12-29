@@ -30,6 +30,8 @@ The package is not on npm yet, so `pi install npm:@fitchgc/pi-team` does not wor
 ```bash
 /team init     # write .pi/team.json and generate role files for this project
 /team roles    # show the effective roles, models, and where each came from
+/team inbox    # list board tasks, human attention first
+/team eval [N] # replay QA and reviewer on N completed tasks (default 5)
 /team run <task-file>   # run the pipeline: architect -> coder -> gate -> QA -> reviewer
 /team status   # show the active run: stages, active agents, fix budget left
 /team resume <task-file>  # resume an interrupted run where it stopped
@@ -38,9 +40,33 @@ The package is not on npm yet, so `pi install npm:@fitchgc/pi-team` does not wor
 
 `/team run`, `/team resume`, and `team_dispatch` supervise the same task file until it passes, needs human attention, or runs out of retries. Keep Pi open: supervision runs in the extension process, not a daemon. After restarting Pi, use `/team resume` for an interrupted task.
 
+## Inbox
+
+`/team inbox` lists tasks in the configured board directory. Escalations and rejections come first, then interruptions, active work, pending tasks and passes. Each row shows the task ID, recorded status, title and next action. Escalation details come from the board, not a fresh model call.
+
+## Replay evaluations
+
+`/team eval 5` randomly samples up to five passed or rejected tasks with recorded QA verdicts. It sends only `需求`, `验收标准` and `实现记录` (or `diff 摘要`) to QA, then includes the new QA response for the reviewer. Missing inputs are reported before spawning. Replay uses a temporary working directory, not the checkout, and does not run the coder or test gate.
+
+The command reports agreement and cost. `.tasks/eval-YYYY-MM-DD.md` (UTC, replaced on the same day) shows each comparison. A rejection by either role counts as a rejection; the historical comparison uses QA and any recorded review, not a later security audit. Replay usage goes through the normal cost callback without changing the source tasks.
+
 ## Configure per project
 
 `.pi/team.json` selects which roles the project uses and overrides each role's model, prompt, skills, tools, and turn limit. A hand-edited `.pi/agents/<role>.md` always wins over the JSON. See `team.schema.json` for the full schema.
+
+### Per-task budget
+
+```json
+{
+  "budget": { "perTaskUsd": 10, "warnAt": [0.7, 0.85] }
+}
+```
+
+Omit `budget` for no limit. `perTaskUsd` must be positive. `warnAt` defaults to the fractions shown; use strictly increasing values from 0 to 1, or `[]` for no warnings. The board's `## 预算` section carries reported spending and one-time warnings across attempts. At or above the limit, the run escalates as `打回` with the amount spent and the cap. Raise the limit or remove `budget`, then `/team resume <task-file>`.
+
+Checks use reported agent costs, not token estimates. The official adapter reports costs; a backend without cost data cannot enforce a dollar cap. A stage or already-running parallel workers can overshoot before costs arrive.
+
+### Supervisor
 
 The supervisor is on by default. These are the defaults in `.pi/team.json`:
 
@@ -62,6 +88,8 @@ Set `"supervisor": { "enabled": false }` for the original single-attempt behavio
 - **Stop:** `通过` is final. `打回` after the fix budget is exhausted, other rejections, configuration/permission errors and unknown interruptions escalate without auto-resume. `/team stop` and caller cancellation never trigger a retry.
 
 ## Status
+
+Parallel coder tickets start in submission order within each dependency wave. The local limit is four unless `maxConcurrent` is set to a positive integer in `subagents.json`. The widget and `/team status` show the waiting count (`排队中`); `/team stop` cancels the queue and active workers. Parallel tasks still require the HerbertGao backend.
 
 `/team status` shows the active attempt or a supervisor waiting between attempts. Automatic retries are silent; the task's `## 监督记录` section records the reason, delay and terminal outcome. Pi notifies you only on success, escalation or exhausted retries. Fix rounds are separate from supervisor retries; each resume uses the existing flow's fresh fix budget.
 

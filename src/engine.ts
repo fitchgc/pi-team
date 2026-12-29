@@ -3,9 +3,10 @@ import { mkdir, readFile, readdir, realpath, unlink, writeFile } from "node:fs/p
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseAgentFile, type ResolvedConfig } from "./config.js";
+import { taskBudget } from "./budget.js";
 import { runGate, type GateResult } from "./gate.js";
 import { realGit, mergeTicket, type Git } from "./git.js";
-import type { ProgressCallback, ProgressStage } from "./progress.js";
+import type { ProgressCallback, ProgressStage, RunProgress } from "./progress.js";
 import { ticketFiles, ticketWaves } from "./tickets.js";
 import type { ResumeStage } from "./resume.js";
 import type { AgentCost, RpcClientLike, SubagentInfo } from "./rpc.js";
@@ -25,6 +26,7 @@ export interface RunLock {
   currentAgentId?: string;
   currentAgentIds?: string[];
   currentRoles?: string[];
+  queued?: number;
   fixRoundsUsed?: number;
   taskFile?: string;
 }
@@ -36,6 +38,7 @@ export interface EngineDeps {
   config: ResolvedConfig;
   onProgress?: ProgressCallback;
   onAgentCost?: (role: string, cost: AgentCost) => void;
+  onBudgetWarning?: (message: string) => void;
   git?: Git;
   agentDir?: string;
   gate?: (testCommand: string | undefined, cwd: string, timeoutMs?: number) => Promise<GateResult>;
@@ -56,9 +59,9 @@ export interface RunSummary {
   cost?: { totalUsd: number; partial: boolean; agents: RunCost[] };
 }
 
-type RunCost = AgentCost & { role: string; agentId: string };
+export type RunCost = AgentCost & { role: string; agentId: string };
 
-async function recordCost(
+export async function recordCost(
   rpc: RpcClientLike,
   costs: RunCost[],
   role: string,
@@ -89,16 +92,17 @@ function summarizeCosts(agents: RunCost[], spawned: number): Pick<RunSummary, "c
   } };
 }
 
-const agentTimeoutMs = 4 * 60 * 60 * 1000;
+export const agentTimeoutMs = 4 * 60 * 60 * 1000;
 const defaultStallMs = 10 * 60 * 1000;
 const defaultPollMs = 30 * 1000;
 const boardOperations = new Map<string, Promise<void>>();
+const activeWaves = new Map<string, AbortController>();
 
 async function waitForAgent(
   deps: EngineDeps,
   agentId: string,
   opts: { timeoutMs: number; signal?: AbortSignal; settled?: boolean },
-  progress: { runId: string; taskId: string; stage: ProgressStage; activeRole: string; rounds: number; fixRoundsUsed: number; fixBudget: number },
+  progress: RunProgress & { activeRole: string },
 ): Promise<SubagentInfo> {
   const stallMs = deps.stallMs ?? defaultStallMs;
   const pollMs = deps.pollMs ?? defaultPollMs;
@@ -184,6 +188,7 @@ function isRunLock(value: unknown): value is RunLock {
     && "taskId" in value && typeof value.taskId === "string" && value.taskId.length > 0
     && "startedAt" in value && typeof value.startedAt === "number" && Number.isFinite(value.startedAt)
     && (!("taskFile" in value) || typeof value.taskFile === "string")
+    && (!("queued" in value) || (typeof value.queued === "number" && Number.isSafeInteger(value.queued) && value.queued >= 0))
     && (!("fixRoundsUsed" in value) || (typeof value.fixRoundsUsed === "number"
       && Number.isFinite(value.fixRoundsUsed) && value.fixRoundsUsed >= 0))
     && (!("currentRoles" in value) || (Array.isArray(value.currentRoles)
@@ -433,6 +438,9 @@ export async function runSmallFlow(
       return text;
     };
 
+    const budget = taskBudget(deps, task, runCosts, edit, summary);
+    const paused = await budget.check(startAt ?? "coder");
+    if (paused) return paused;
     const agent = async (name: "coder" | "qa" | "security-auditor", prompt: string) => {
       const role = config.roles[name];
       const lock = await readRunLock(boardDir);
@@ -487,6 +495,8 @@ export async function runSmallFlow(
       qaEvidence = conclusion.evidence;
       const status = await finishWithSecurityAudit(config, taskFile, agent, edit,
         fresh => updateConclusion(fresh, conclusion));
+      const stopped = await budget.check("auditor");
+      if (stopped) return stopped;
       return summary(status, status === "打回", status === "打回" ? "security audit rejected" : undefined);
     }
 
@@ -499,7 +509,7 @@ export async function runSmallFlow(
         if (coder.info.status !== "completed") {
           const failure = `coder agent ${coder.info.status}: ${coder.info.error || "(no error)"}`;
           await edit((fresh) => interrupted(fresh, failure));
-          return summary("已中断");
+          return await budget.check("coder") ?? summary("已中断");
         }
 
         const record = [
@@ -507,6 +517,8 @@ export async function runSmallFlow(
           coder.info.result || "(no result text)",
         ].join("\n");
         await edit((fresh) => updateStatus(updateSection(fresh, "实现记录", record), "待验收"));
+        const stopped = await budget.check("verify");
+        if (stopped) return stopped;
       }
 
       const { testCommand } = parseTaskFile(taskFile, await readTask());
@@ -528,7 +540,7 @@ export async function runSmallFlow(
         if (qa.info.status !== "completed") {
           const failure = `qa agent ${qa.info.status}: ${qa.info.error || "(no error)"}`;
           await edit((fresh) => interrupted(fresh, failure));
-          return summary("已中断");
+          return await budget.check("verify") ?? summary("已中断");
         }
         const reply = qa.info.result ?? "";
         conclusion = parseVerdict(reply) ?? {
@@ -540,8 +552,14 @@ export async function runSmallFlow(
 
       qaEvidence = conclusion.evidence;
       const conclude = (fresh: string) => updateConclusion(fresh, conclusion);
+      if (budget.exhausted()) await edit(conclude);
+      const stopped = await budget.check(conclusion.verdict === "打回" ? "coder"
+        : needsSecurityAudit(config, task.labels) ? "auditor" : "verify");
+      if (stopped) return stopped;
       if (conclusion.verdict === "通过") {
         const status = await finishWithSecurityAudit(config, taskFile, agent, edit, conclude);
+        const audited = await budget.check("auditor");
+        if (audited) return audited;
         return summary(status, status === "打回", status === "打回" ? "security audit rejected" : undefined);
       }
       if (fixRoundsUsed >= config.fixBudget) {
@@ -654,9 +672,11 @@ export async function runBigFlow(
     const emit = (stage: ProgressStage, activeRole?: string) => {
       deps.onProgress?.({
         runId, taskId: task.id, stage, ...(activeRole !== undefined && { activeRole }),
-        rounds, fixRoundsUsed, fixBudget: config.fixBudget,
+        rounds, fixRoundsUsed, fixBudget: config.fixBudget, ...(queued && { queued }),
       });
     };
+    let queued = 0;
+    let concurrency: number | undefined;
     let startAt = opts.startAt ?? "architect";
     const planTickets = task.parallel && (startAt === "architect" || startAt === "coder");
     if (planTickets && rpc.backend === "official") {
@@ -682,6 +702,9 @@ export async function runBigFlow(
       return text;
     };
 
+    const budget = taskBudget(deps, task, runCosts, edit, summary);
+    const paused = await budget.check(startAt);
+    if (paused) return paused;
     const agent = async (
       name: "architect" | "planner" | "coder" | "qa" | "reviewer" | "security-auditor", prompt: string,
       ticketId?: string, waitSignal = signal,
@@ -709,18 +732,19 @@ export async function runBigFlow(
       agentsSpawned++;
       if (name === "coder") rounds++;
       try {
-        emit(name, name);
         if (ticketId) {
           await withBoard(boardDir, async () => {
             const current = await requireLock(boardDir, runId);
             waitSignal?.throwIfAborted();
             (current.currentAgentIds ??= []).push(id);
             (current.currentRoles ??= []).push("coder");
+            current.queued = queued;
             await writeFile(lockPath(boardDir), JSON.stringify(current));
           });
         } else {
           await patchLock(boardDir, { currentAgentId: id, currentRoles: [name] }, runId);
         }
+        emit(name, name);
       } catch (error) {
         await rpc.stop(id).catch(() => {});
         throw error;
@@ -728,6 +752,7 @@ export async function runBigFlow(
       signal?.throwIfAborted();
       const info = await waitForAgent(deps, id, { timeoutMs: agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) }, {
         runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
+        get queued() { return queued || undefined; },
       });
       await recordCost(rpc, runCosts, name, info.id, deps.onAgentCost);
       signal?.throwIfAborted();
@@ -772,7 +797,8 @@ export async function runBigFlow(
           if (!hasCode(error, "ENOENT")) throw error;
           return "{}";
         });
-        const enabled: unknown = JSON.parse(settings)?.worktreeIsolation;
+        const { worktreeIsolation: enabled, maxConcurrent } = JSON.parse(settings) ?? {};
+        if (Number.isSafeInteger(maxConcurrent) && maxConcurrent > 0) concurrency ??= maxConcurrent;
         if (enabled === false) throw new Error("parallel coding requires worktreeIsolation in subagents.json");
         if (enabled === true) break;
       }
@@ -811,9 +837,11 @@ export async function runBigFlow(
         "Design the shared interfaces and module boundaries. Do not modify any files.",
         "Return the design for the implementer in your final message.",
       ].join("\n"));
-      if (!architect) return summary("已中断");
+      if (!architect) return await budget.check("architect") ?? summary("已中断");
       const design = (architect.info.result || "(no result text)").replace(/^## /gm, "### ");
       text = await edit((fresh) => updateSection(fresh, "接口设计", design));
+      const stopped = await budget.check("coder");
+      if (stopped) return stopped;
       designPrompt = `## 接口设计\n${design}\n\n`;
     } else {
       text = await edit((fresh) => updateSection(fresh, "接口设计", "architect disabled; skipped"));
@@ -828,21 +856,35 @@ export async function runBigFlow(
         `Include header lines '- 父任务：${task.id}' and '- 依赖：' (comma-separated blocking IDs or empty).`,
         "Include ## 需求 and ## 验收标准. Write only subtask files. Leave the parent and code untouched.",
       ].join("\n"));
-      if (!planner) return summary("已中断");
+      if (!planner) return await budget.check("coder") ?? summary("已中断");
+      const stopped = await budget.check("coder");
+      if (stopped) return stopped;
       const waves = await ticketWaves(boardDir, task.id, before);
+      const limit = concurrency ?? 4;
       for (const wave of waves) {
         const cancel = new AbortController();
         const waveSignal = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
-        const jobs = wave.map(async ticket => {
+        activeWaves.set(runId, cancel);
+        const execute = async (ticket: typeof wave[number]) => {
           const coder = await agent("coder", [designPrompt, `Subtask file: ${ticket.filename}`, ticket.text,
             "Implement only this ticket in your worktree and run its tests. Leave board files untouched.",
           ].join("\n"), ticket.id, waveSignal);
           if (!coder) throw new Error(`subtask ${ticket.id} interrupted`);
           return { ticket, coder };
+        };
+        const results: Awaited<ReturnType<typeof execute>>[] = [];
+        let cursor = 0;
+        queued = Math.max(0, wave.length - limit);
+        const jobs = Array.from({ length: Math.min(wave.length, limit) }, async () => {
+          while (cursor < wave.length && !budget.exhausted()) {
+            waveSignal.throwIfAborted();
+            const index = cursor++;
+            if (index >= limit) queued--;
+            results[index] = await execute(wave[index]);
+          }
         });
-        let results: Awaited<(typeof jobs)[number]>[];
         try {
-          results = await Promise.all(jobs);
+          await Promise.all(jobs);
         } catch (error) {
           cancel.abort();
           await withBoard(boardDir, async () => {
@@ -854,7 +896,13 @@ export async function runBigFlow(
             await writeFile(lockPath(boardDir), JSON.stringify(lock));
           });
           await Promise.allSettled(jobs);
+          if (config.budget && !signal?.aborted && (await readRunLock(boardDir))?.runId === runId) {
+            const stopped = await budget.check("coder");
+            if (stopped) return stopped;
+          }
           throw error;
+        } finally {
+          activeWaves.delete(runId);
         }
         const touched = new Map<string, string[]>();
         for (const { ticket, coder } of results) {
@@ -870,6 +918,8 @@ export async function runBigFlow(
           });
           if (escalated) return summary("打回", true, "parallel merge conflict");
         }
+        const paused = await budget.check(cursor === wave.length && wave === waves.at(-1) ? "verify" : "coder");
+        if (paused) return paused;
       }
       text = await edit(fresh => updateStatus(fresh, "待验收"));
     }
@@ -883,7 +933,7 @@ export async function runBigFlow(
       if (codeThisPass && (!task.parallel || fixRoundsUsed > 0)) {
         const prompt = coderPrompt(taskFile, text, fixRoundsUsed > 0, fixSection);
         const coder = await agent("coder", designPrompt + prompt);
-        if (!coder) return summary("已中断");
+        if (!coder) return await budget.check("coder") ?? summary("已中断");
 
         const record = [
           `coder ${coder.id} (${coder.info.durationMs}ms, ${coder.info.toolUses} tool uses):`,
@@ -892,6 +942,8 @@ export async function runBigFlow(
         await edit((fresh) => updateStatus(
           task.parallel ? appendRecord(fresh, record) : updateSection(fresh, "实现记录", record), "待验收",
         ));
+        const stopped = await budget.check("verify");
+        if (stopped) return stopped;
       }
       let conclusion: NonNullable<ReturnType<typeof parseVerdict>>;
       if (startAt === "reviewer" || startAt === "auditor") {
@@ -912,7 +964,7 @@ export async function runBigFlow(
           };
         } else {
           const qa = await agent("qa", designPrompt + qaPrompt(taskFile, await readTask()));
-          if (!qa) return summary("已中断");
+          if (!qa) return await budget.check("verify") ?? summary("已中断");
           const reply = qa.info.result ?? "";
           conclusion = parseVerdict(reply) ?? {
             verdict: "打回",
@@ -925,6 +977,10 @@ export async function runBigFlow(
       qaEvidence = conclusion.evidence;
       let conclude = (fresh: string) => updateConclusion(fresh, conclusion);
       let passed = conclusion.verdict === "通过";
+      if (budget.exhausted()) await edit(conclude);
+      const stopped = await budget.check(!passed ? "coder" : config.roles.reviewer.enabled ? "reviewer"
+        : needsSecurityAudit(config, task.labels) ? "auditor" : "verify");
+      if (stopped) return stopped;
       fixSection = "验收结论";
       if (startAt === "auditor") {
         const report = getSection(text, "评审结论");
@@ -932,7 +988,7 @@ export async function runBigFlow(
       } else if (passed && config.roles.reviewer.enabled) {
         text = await edit(conclude);
         const reviewer = await agent("reviewer", reviewerPrompt(text));
-        if (!reviewer) return summary("已中断");
+        if (!reviewer) return await budget.check("reviewer") ?? summary("已中断");
         const reply = (reviewer.info.result || "(no result text)").replace(/^## /gm, "### ");
         const verdict = parseVerdict(reply);
         passed = verdict?.verdict === "通过";
@@ -940,10 +996,15 @@ export async function runBigFlow(
           "- verdict：打回", "- 打回原因：reviewer returned no parseable verdict", reply,
         ].join("\n");
         conclude = (fresh) => updateSection(fresh, "评审结论", report);
+        if (budget.exhausted()) await edit(conclude);
+        const reviewed = await budget.check(!passed ? "coder" : needsSecurityAudit(config, task.labels) ? "auditor" : "reviewer");
+        if (reviewed) return reviewed;
         fixSection = "评审结论";
       }
       if (passed) {
         const status = await finishWithSecurityAudit(config, taskFile, agent, edit, conclude);
+        const audited = await budget.check("auditor");
+        if (audited) return audited;
         return summary(status, status === "打回", status === "打回" ? "security audit rejected" : undefined);
       }
       if (fixRoundsUsed >= config.fixBudget) {
@@ -995,6 +1056,7 @@ export function stopRun(
   return withBoard(boardDir, async () => {
     const lock = await loadLock(boardDir);
     if (!lock) return { stopped: false };
+    activeWaves.get(lock.runId)?.abort();
     try {
       await stopAgents(rpc, lock);
       const filename = opts.taskFile ?? lock.taskFile ?? await findTaskFile(boardDir, lock.taskId);

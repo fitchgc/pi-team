@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 
 import type { ResolvedConfig } from "./config.js";
+import { pausedStage } from "./budget.js";
 import { needsSecurityAudit, runConfiguredFlow, taskPath, type EngineDeps, type RunSummary } from "./engine.js";
 import { getSection, parseTaskFile, type TaskFile } from "./taskfile.js";
 
@@ -22,7 +23,8 @@ export async function resumeFlow(
 ): Promise<RunSummary> {
   const text = await readFile(await taskPath(deps.boardDir, opts.taskFile), "utf8");
   const task = parseTaskFile(opts.taskFile, text);
-  if (task.status !== "已中断") {
+  const paused = task.status === "打回" ? pausedStage(text) : undefined;
+  if (task.status !== "已中断" && !paused) {
     throw new Error(`task ${task.id} is not interrupted (status: ${task.status}); use /team run to start it`);
   }
 
@@ -38,6 +40,6 @@ export async function resumeFlow(
     },
   };
   const stage = deriveStartStage(task, text, stageConfig);
-  const startAt = opts.retryCoder && stage !== "architect" ? "coder" : stage;
+  const startAt = paused ?? (opts.retryCoder && stage !== "architect" ? "coder" : stage);
   return runConfiguredFlow({ ...deps, config }, { taskFile: opts.taskFile, signal: opts.signal, startAt });
 }

@@ -30,6 +30,7 @@ export interface SupervisorConfig {
 }
 
 export interface TeamConfig {
+  budget?: { perTaskUsd: number; warnAt: number[] };
   version: 1;
   subagents: "herbertgao" | "official";
   board: string;
@@ -62,6 +63,7 @@ export interface RoleDefinition extends AgentFrontmatter {
 }
 
 export interface ResolvedConfig {
+  budget?: TeamConfig["budget"];
   subagents: TeamConfig["subagents"];
   board: string;
   dispatcherModel?: string;
@@ -289,6 +291,23 @@ function parseLayer(text: string): ConfigLayer {
       case "fixBudget":
         layer.fixBudget = integer(value, key, 0, 10);
         break;
+      case "budget": {
+        const budget = record(value, key);
+        for (const field of Object.keys(budget)) {
+          if (field !== "perTaskUsd" && field !== "warnAt") throw new Error(`unknown budget field: ${field}`);
+        }
+        const { perTaskUsd, warnAt = [0.7, 0.85] } = budget;
+        if (typeof perTaskUsd !== "number" || !Number.isFinite(perTaskUsd) || perTaskUsd <= 0) {
+          throw new Error("budget.perTaskUsd must be a positive number");
+        }
+        if (!Array.isArray(warnAt) || warnAt.some((threshold, index) =>
+          typeof threshold !== "number" || !(threshold >= 0 && threshold <= 1)
+          || (index > 0 && threshold <= warnAt[index - 1]))) {
+          throw new Error("budget.warnAt must be a strictly ascending array between 0 and 1");
+        }
+        layer.budget = { perTaskUsd, warnAt };
+        break;
+      }
       case "defaultFlow":
         layer.defaultFlow = choice(value, ["small", "big"] as const, key);
         break;
@@ -451,6 +470,7 @@ export async function resolveConfig(opts: {
   const { subagents, board, dispatcherModel, fixBudget, defaultFlow, securityAudit, supervisor } = config;
   return {
     subagents, board, fixBudget, defaultFlow, securityAudit, supervisor, roles,
+    ...(config.budget && { budget: config.budget }),
     ...(dispatcherModel === undefined ? {} : { dispatcherModel }),
   };
 }

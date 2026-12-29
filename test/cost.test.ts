@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { ResolvedConfig, RoleDefinition, RoleName } from "../src/config.js";
 import { dispatchTask } from "../src/dispatch.js";
 import { runConfiguredFlow, type EngineDeps } from "../src/engine.js";
+import { runSupervised } from "../src/supervised-run.js";
 import type { AgentCost, RpcClientLike, SubagentInfo } from "../src/rpc.js";
 
 const taskFile = "T-001-cost.md";
@@ -64,6 +65,7 @@ async function fixture(context: TestContext, rpc: FakeRpc): Promise<EngineDeps> 
 test("small flow reports coder and QA cost in completion order", async context => {
   const deps = await fixture(context, new CostRpc(qa));
   const summary = await runConfiguredFlow(deps, { taskFile });
+  assert.doesNotMatch(await readFile(join(deps.boardDir, taskFile), "utf8"), /## 预算/);
   assert.equal(summary.status, "通过");
   assert.deepEqual(summary.cost, {
     totalUsd: coder.costUsd + qa.costUsd, partial: false,
@@ -72,6 +74,59 @@ test("small flow reports coder and QA cost in completion order", async context =
       { role: "qa", agentId: "2", ...qa },
     ],
   });
+});
+
+test("budget persists warnings, blocks unchanged resume and continues after a raise", async context => {
+  const rpc = new CostRpc(qa);
+  const deps = await fixture(context, rpc);
+  deps.config.budget = { perTaskUsd: 0.008, warnAt: [0.7, 0.85] };
+  const warnings: string[] = [];
+  deps.onBudgetWarning = message => warnings.push(message);
+  const first = await runSupervised(deps, { taskFile });
+  assert.equal(first.status, "打回");
+  assert.equal(first.escalated, true);
+  assert.match(first.escalationReason!, /预算熔断.*\$0.008.*\$0.008/);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /70%/);
+  assert.match(warnings[1], /85%/);
+  const resume = () => runSupervised(deps, { taskFile, resume: true });
+  assert.equal((await resume()).status, "打回");
+  assert.deepEqual(rpc.roles, ["coder"]);
+  deps.config.budget.perTaskUsd = 0.014;
+  assert.equal((await resume()).status, "通过");
+  assert.deepEqual(rpc.roles, ["coder", "qa"]);
+  assert.equal(warnings.length, 2);
+  assert.match(await readFile(join(deps.boardDir, taskFile), "utf8"), /累计 USD：0.0123/);
+});
+
+test("failed QA spending survives supervisor retries without duplicate warnings", async context => {
+  const rpc = new CostRpc(qa);
+  const wait = rpc.waitForCompletion.bind(rpc);
+  rpc.waitForCompletion = async id => id === "2"
+    ? { ...await wait(id), status: "error", error: "ECONNRESET" } : wait(id);
+  const deps = await fixture(context, rpc);
+  deps.config.supervisor = { enabled: true, maxRetries: 1, backoffMs: 0, stallGraceMs: 100 };
+  deps.config.budget = { perTaskUsd: 0.016, warnAt: [0.7] };
+  const warnings: string[] = [];
+  deps.onBudgetWarning = message => warnings.push(message);
+  const summary = await runSupervised(deps, { taskFile });
+  assert.deepEqual(rpc.roles, ["coder", "qa", "qa"]);
+  assert.equal(warnings.length, 1);
+  assert.match(summary.escalationReason!, /预算熔断.*0.0166/);
+});
+
+test("big flow pauses before reviewer and resumes without budget", async context => {
+  const rpc = new CostRpc(qa);
+  rpc.waitForCompletion = async id => completed(id, rpc.roles[Number(id) - 1], pass);
+  const deps = await fixture(context, rpc);
+  deps.config.defaultFlow = "big";
+  deps.config.budget = { perTaskUsd: 0.016, warnAt: [] };
+  const summary = await runSupervised(deps, { taskFile });
+  assert.match(summary.escalationReason!, /预算熔断/);
+  assert.deepEqual(rpc.roles, ["architect", "coder", "qa"]);
+  delete deps.config.budget;
+  assert.equal((await runSupervised(deps, { taskFile, resume: true })).status, "通过");
+  assert.deepEqual(rpc.roles, ["architect", "coder", "qa", "reviewer"]);
 });
 
 test("small flow reports each collected cost to onAgentCost", async context => {

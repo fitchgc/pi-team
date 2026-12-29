@@ -20,6 +20,8 @@ import {
   type EngineDeps,
 } from "../src/engine.js";
 import type { RpcClient, SpawnOptions, SubagentInfo } from "../src/rpc.js";
+import { formatProgressLines } from "../src/progress.js";
+import { formatRunStatus, getRunStatus } from "../src/status.js";
 import { getSection, parseTaskFile } from "../src/taskfile.js";
 
 interface SpawnCall {
@@ -601,6 +603,66 @@ async function parallelFixture(context: TestContext, dependencies = ["", ""]) {
   };
   return { ...setup, calls, deleted, gitResult, runBig: () => runBigFlow(deps, { taskFile: filename }) };
 }
+
+test("queued coders fill free slots FIFO while merges stay ordered", { timeout: 5000 }, async context => {
+  const { deps, rpc, runBig, deleted } = await parallelFixture(context, ["", "", "", ""]);
+  await mkdir(join(deps.cwd, ".pi"));
+  await writeFile(join(deps.cwd, ".pi", "subagents.json"), '{"maxConcurrent":2}');
+  const lines: string[] = [];
+  deps.onProgress = event => lines.push(...formatProgressLines(event));
+  const normal = rpc.onWait!;
+  let release!: () => void;
+  const last = new Promise<void>(resolve => { release = resolve; });
+  let running = 0;
+  rpc.onWait = async (id, signal) => {
+    await normal(id, signal);
+    if (rpc.calls[Number(id.slice(6)) - 1].type !== "coder") return;
+    assert.ok(++running <= 2);
+    if (id === "agent-3") await last;
+    if (id === "agent-4") assert.match(formatRunStatus((await getRunStatus(deps))!), /排队中：2/);
+    if (id === "agent-6") release();
+    running--;
+  };
+  assert.equal((await runBig()).status, "通过");
+  assert.ok(lines.includes("排队中：2") && lines.includes("排队中：1"));
+  assert.deepEqual(deleted, [3, 4, 5, 6].map(index => `pi-agent-agent-${index}`));
+  for (const [index, call] of rpc.calls.slice(2, 6).entries()) assert.ok(call.prompt.includes(`Implement T-001-${index + 1}`));
+});
+
+test("a full budget stops queued tickets before another spawn", async context => {
+  const { deps, rpc, runBig, text } = await parallelFixture(context, ["", "", ""]);
+  await mkdir(join(deps.cwd, ".pi"));
+  await writeFile(join(deps.cwd, ".pi", "subagents.json"), '{"maxConcurrent":1}');
+  deps.config.budget = { perTaskUsd: 0.3, warnAt: [] };
+  deps.rpc.cost = async () => ({ costUsd: 0.1, inputTokens: 1, outputTokens: 1 });
+  const summary = await runBig();
+  assert.match(summary.escalationReason!, /预算熔断.*0.3/);
+  assert.deepEqual(rpc.calls.map(call => call.type), ["architect", "planner", "coder"]);
+  assert.match(await text(), /T-001-1: merged/);
+});
+
+test("stop aborts the active wave without starting queued coders", { timeout: 5000 }, async context => {
+  const { deps, rpc, runBig, text } = await parallelFixture(context, Array(6).fill(""));
+  const normal = rpc.onWait!;
+  let ready!: () => void;
+  const full = new Promise<void>(resolve => { ready = resolve; });
+  rpc.onWait = async (id, signal) => {
+    await normal(id, signal);
+    if (Number(id.slice(6)) < 3) return;
+    if (id === "agent-6") ready();
+    await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve(), { once: true }));
+    signal!.throwIfAborted();
+  };
+  const done = assert.rejects(runBig(), /abort/i);
+  await full;
+  assert.equal((await getRunStatus(deps))?.queued, 2);
+  await stopRun(deps);
+  await done;
+  assert.equal(rpc.calls.length, 6);
+  assert.equal(rpc.stopped.length, 4);
+  assert.equal(await readRunLock(deps.boardDir), undefined);
+  assert.match(await text(), /stopped by \/team stop/);
+});
 
 test("parallel coders share a wave, then merge before verification", { timeout: 5000 }, async context => {
   const { deps, rpc, boardDir, calls, deleted, text, runBig } = await parallelFixture(context);
