@@ -54,6 +54,25 @@ The command reports agreement and cost. `.tasks/eval-YYYY-MM-DD.md` (UTC, replac
 
 `.pi/team.json` selects which roles the project uses and overrides each role's model, prompt, skills, tools, and turn limit. A hand-edited `.pi/agents/<role>.md` always wins over the JSON. See `team.schema.json` for the full schema.
 
+### CLI backend per role
+
+Run `agy` interactively once to sign in, then set the coder's backend in `.pi/team.json`:
+
+```json
+{
+  "roles": {
+    "coder": { "backend": { "type": "cli", "preset": "agy", "timeoutMs": 1800000 } }
+  }
+}
+```
+
+Other roles still use the configured subagents backend. Routing applies even when a project agent file supplies the role prompt. The CLI receives that prompt followed by the task in a single argument (100 KiB combined UTF-8 limit). `/team eval` continues to use subagents.
+
+- The `agy` preset requests JSON and sets `--print-timeout` in whole seconds rounded up. Without `timeoutMs`, the engine's four-hour limit applies. Set `backend.model` or the role's `model` to an agy slug; inherited Pi `provider/modelId` values are not forwarded.
+- Headless agy uses auto permissions for file access and safe commands. The preset does not pass `--dangerously-skip-permissions`. `backend.args` appends optional flags. Only run trusted project configurations: CLI commands run with your local permissions.
+- For another CLI, use `"backend": { "type": "cli", "command": "my-agent", "args": ["-p", "{prompt}"] }`. Arguments are passed directly without a shell, stdin is closed, and stdout is the result.
+- CLI agents cannot be steered and report no costs. Mixed cost totals are partial; CLI spending does not count toward budget warnings or the dollar cap. `/team stop` terminates the process group.
+
 ### Per-task budget
 
 ```json

@@ -43,7 +43,8 @@ export async function evaluate(deps: EngineDeps, count = 5, signal?: AbortSignal
         const prompt = [input, evidence, "Historical replay: judge only the supplied records. Do not use tools, run commands or modify files.",
           "Return - verdict：通过 or - verdict：打回 followed by evidence."].join("\n");
         const { id } = await deps.rpc.spawn(name, prompt, {
-          cwd, inheritContext: false, model: role.model, maxTurns: role.maxTurns, thinkingLevel: role.thinking,
+          cwd, inheritContext: false, model: role.backend ? undefined : role.model,
+          maxTurns: role.maxTurns, thinkingLevel: role.thinking,
           description: `pi-team eval ${name}: ${task.id}`,
         });
         try {

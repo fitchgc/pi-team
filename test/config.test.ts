@@ -24,6 +24,32 @@ async function fixture(context: TestContext) {
   return { root, opts, put, resolve: () => resolveConfig(opts) };
 }
 
+test("CLI routing survives agent files without inheriting a Pi provider model", async context => {
+  const { put, opts, resolve } = await fixture(context);
+  const backend = { type: "cli", preset: "agy", args: ["--extra"], timeoutMs: 1501 };
+  const path = join(opts.projectDir, ".pi", "team.json");
+  await put(join(opts.projectDir, ".pi", "agents", "coder.md"), "---\nmodel: provider/id\n---\nFile prompt");
+  await put(path, JSON.stringify({ roles: { coder: { backend } } }));
+  const { coder } = (await resolve()).roles;
+  assert.deepEqual(coder.backend, backend);
+  assert.equal(coder.prompt, "File prompt");
+  assert.equal(coder.model, undefined);
+  await put(path, JSON.stringify({ roles: { coder: { backend, model: "slug" } } }));
+  assert.equal((await resolve()).roles.coder.model, "slug");
+});
+
+test("CLI config requires a preset or a command with a prompt argument", () => {
+  const parse = (backend: unknown) => parseTeamConfig(JSON.stringify({ roles: { coder: { backend } } }));
+  const custom = { type: "cli", command: "tool", args: ["--task={prompt}"] };
+  assert.deepEqual(parse(custom).roles.coder.backend, custom);
+  for (const backend of [null, {}, { type: "cli" }, { ...custom, type: "rpc" }, { ...custom, preset: "agy" },
+    { type: "cli", preset: "other" }, { ...custom, args: null }, { ...custom, args: [1] }, { ...custom, args: [] },
+    { ...custom, command: " " }, { ...custom, model: "" }, { ...custom, timeoutMs: 0 }, { ...custom, timeoutMs: 1.5 },
+    { ...custom, timeoutMs: 2 ** 31 }, { ...custom, typo: true }]) {
+    assert.throws(() => parse(backend), /roles.coder.backend/);
+  }
+});
+
 test("budget resolves default warnings and validates thresholds", async context => {
   const { put, opts, resolve } = await fixture(context);
   await put(join(opts.projectDir, ".pi", "team.json"), JSON.stringify({ budget: { perTaskUsd: 2 } }));

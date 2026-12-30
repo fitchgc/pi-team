@@ -32,10 +32,11 @@ function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
 
 export function runCommand(
   cmd: string | readonly [string, ...string[]],
-  opts: { cwd: string; timeoutMs?: number },
+  opts: { cwd: string; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
     const [program, ...args] = typeof cmd === "string" ? ["sh", "-c", cmd] : cmd;
+    opts.signal?.throwIfAborted();
     const child = spawn(program, args, {
       cwd: opts.cwd,
       shell: false,
@@ -43,6 +44,10 @@ export function runCommand(
       stdio: ["ignore", "pipe", "pipe"],
     });
     const pid = child.pid;
+    const abort = () => {
+      if (pid !== undefined) signalGroup(pid, "SIGKILL");
+    };
+    opts.signal?.addEventListener("abort", abort, { once: true });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -76,11 +81,13 @@ export function runCommand(
     }, opts.timeoutMs ?? defaultTimeoutMs);
 
     child.once("error", (error) => {
+      opts.signal?.removeEventListener("abort", abort);
       clearTimeout(deadline);
       clearTimeout(escalation);
       reject(error);
     });
     child.once("close", (code) => {
+      opts.signal?.removeEventListener("abort", abort);
       clearTimeout(deadline);
       try {
         // Descendants can close their pipes and outlive the shell.

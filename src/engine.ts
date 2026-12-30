@@ -10,6 +10,7 @@ import type { ProgressCallback, ProgressStage, RunProgress } from "./progress.js
 import { ticketFiles, ticketWaves } from "./tickets.js";
 import type { ResumeStage } from "./resume.js";
 import type { AgentCost, RpcClientLike, SubagentInfo } from "./rpc.js";
+import { routeRoles } from "./rpc-cli.js";
 import {
   getSection,
   parseTaskFile,
@@ -83,8 +84,8 @@ export async function recordCost(
   }
 }
 
-function summarizeCosts(agents: RunCost[], spawned: number): Pick<RunSummary, "cost"> {
-  if (!agents.length) return {};
+function summarizeCosts(agents: RunCost[], spawned: number, usedCli: boolean): Pick<RunSummary, "cost"> {
+  if (!agents.length && !usedCli) return {};
   return { cost: {
     totalUsd: agents.reduce((total, agent) => total + agent.costUsd, 0),
     partial: agents.length < spawned,
@@ -97,6 +98,12 @@ const defaultStallMs = 10 * 60 * 1000;
 const defaultPollMs = 30 * 1000;
 const boardOperations = new Map<string, Promise<void>>();
 const activeWaves = new Map<string, AbortController>();
+const activeClients = new Map<string, RpcClientLike>();
+
+function routedDeps(deps: EngineDeps): EngineDeps {
+  const rpc = routeRoles(deps.rpc, deps.config.roles, deps.cwd, agentTimeoutMs);
+  return rpc === deps.rpc ? deps : { ...deps, rpc };
+}
 
 async function waitForAgent(
   deps: EngineDeps,
@@ -397,6 +404,7 @@ export async function runSmallFlow(
   deps: EngineDeps,
   opts: { taskFile: string; signal?: AbortSignal; startAt?: ResumeStage },
 ): Promise<RunSummary> {
+  deps = routedDeps(deps);
   const { boardDir, rpc, config } = deps;
   const { taskFile, signal } = opts;
   const readTask = async () => readFile(await taskPath(boardDir, taskFile), "utf8");
@@ -406,12 +414,14 @@ export async function runSmallFlow(
   }
 
   const { runId } = await acquireRunLock(boardDir, task.id);
+  activeClients.set(runId, rpc);
   try {
     let rounds = 0;
     // A human-initiated resume gets a fresh fix budget.
     let fixRoundsUsed = 0;
     const runCosts: RunCost[] = [];
     let agentsSpawned = 0;
+    let usedCli = false;
     const emit = (stage: ProgressStage, activeRole?: string) => {
       deps.onProgress?.({
         runId, taskId: task.id, stage, ...(activeRole !== undefined && { activeRole }),
@@ -424,7 +434,7 @@ export async function runSmallFlow(
 
     const summary = (status: RunSummary["status"], escalated = false, escalationReason?: string): RunSummary => ({
       taskId: task.id, runId, status, rounds, fixRoundsUsed, escalated, gatePassed, qaEvidence,
-      ...summarizeCosts(runCosts, agentsSpawned),
+      ...summarizeCosts(runCosts, agentsSpawned, usedCli),
       ...(escalationReason !== undefined && { escalationReason }),
     });
 
@@ -453,6 +463,7 @@ export async function runSmallFlow(
         ...(role.thinking !== undefined && { thinkingLevel: role.thinking }),
       });
       agentsSpawned++;
+      usedCli ||= Boolean(role.backend);
       if (name === "coder") rounds++;
       try {
         emit(name, name);
@@ -462,7 +473,7 @@ export async function runSmallFlow(
         throw error;
       }
       signal?.throwIfAborted();
-      const info = await waitForAgent(deps, id, { timeoutMs: agentTimeoutMs, signal }, {
+      const info = await waitForAgent(deps, id, { timeoutMs: role.backend?.timeoutMs ?? agentTimeoutMs, signal }, {
         runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
       });
       await recordCost(rpc, runCosts, name, info.id, deps.onAgentCost);
@@ -585,6 +596,7 @@ export async function runSmallFlow(
     }).catch(() => {});
     throw error;
   } finally {
+    activeClients.delete(runId);
     await releaseRunLock(boardDir, runId);
   }
 }
@@ -654,6 +666,7 @@ export async function runBigFlow(
   deps: EngineDeps,
   opts: { taskFile: string; signal?: AbortSignal; startAt?: ResumeStage },
 ): Promise<RunSummary> {
+  deps = routedDeps(deps);
   const { boardDir, rpc, config } = deps;
   const { taskFile, signal } = opts;
   const readTask = async () => readFile(await taskPath(boardDir, taskFile), "utf8");
@@ -663,12 +676,14 @@ export async function runBigFlow(
   }
 
   const { runId } = await acquireRunLock(boardDir, task.id);
+  activeClients.set(runId, rpc);
   try {
     let rounds = 0;
     // A human-initiated resume gets a fresh fix budget.
     let fixRoundsUsed = 0;
     const runCosts: RunCost[] = [];
     let agentsSpawned = 0;
+    let usedCli = false;
     const emit = (stage: ProgressStage, activeRole?: string) => {
       deps.onProgress?.({
         runId, taskId: task.id, stage, ...(activeRole !== undefined && { activeRole }),
@@ -688,7 +703,7 @@ export async function runBigFlow(
 
     const summary = (status: RunSummary["status"], escalated = false, escalationReason?: string): RunSummary => ({
       taskId: task.id, runId, status, rounds, fixRoundsUsed, escalated, gatePassed, qaEvidence,
-      ...summarizeCosts(runCosts, agentsSpawned),
+      ...summarizeCosts(runCosts, agentsSpawned, usedCli),
       ...(escalationReason !== undefined && { escalationReason }),
     });
 
@@ -718,7 +733,7 @@ export async function runBigFlow(
       if (name === "coder" && !ticketId && task.parallel && role.isolation === "worktree") {
         type = "pi-team-coder-main";
         const alias = await readFile(join(deps.cwd, ".pi", "agents", `${type}.md`), "utf8").catch(() => "");
-        if (!alias || parseAgentFile(alias).frontmatter.isolation !== undefined) {
+        if (!role.backend && (!alias || parseAgentFile(alias).frontmatter.isolation !== undefined)) {
           throw new Error("main-checkout coder unavailable; run /team init to generate pi-team-coder-main.md");
         }
       }
@@ -730,6 +745,7 @@ export async function runBigFlow(
         ...(role.thinking !== undefined && { thinkingLevel: role.thinking }),
       });
       agentsSpawned++;
+      usedCli ||= Boolean(role.backend);
       if (name === "coder") rounds++;
       try {
         if (ticketId) {
@@ -750,7 +766,7 @@ export async function runBigFlow(
         throw error;
       }
       signal?.throwIfAborted();
-      const info = await waitForAgent(deps, id, { timeoutMs: agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) }, {
+      const info = await waitForAgent(deps, id, { timeoutMs: role.backend?.timeoutMs ?? agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) }, {
         runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
         get queued() { return queued || undefined; },
       });
@@ -1030,6 +1046,7 @@ export async function runBigFlow(
     }).catch(() => {});
     throw error;
   } finally {
+    activeClients.delete(runId);
     await releaseRunLock(boardDir, runId);
   }
 }
@@ -1058,7 +1075,7 @@ export function stopRun(
     if (!lock) return { stopped: false };
     activeWaves.get(lock.runId)?.abort();
     try {
-      await stopAgents(rpc, lock);
+      await stopAgents(activeClients.get(lock.runId) ?? rpc, lock);
       const filename = opts.taskFile ?? lock.taskFile ?? await findTaskFile(boardDir, lock.taskId);
       if (filename) {
         await updateTaskFile(boardDir, filename, (text) => interrupted(text, "stopped by /team stop"))

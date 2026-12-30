@@ -11,7 +11,13 @@ export const THINKING_LEVELS: readonly ThinkingLevel[] = [
   "off", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
 
+export type CliBackend = { type: "cli"; model?: string; timeoutMs?: number } & (
+  | { preset: "agy"; args?: string[] }
+  | { preset?: undefined; command: string; args: string[] }
+);
+
 export interface RoleOverride {
+  backend?: CliBackend;
   enabled?: boolean;
   model?: string;
   prompt?: string;
@@ -55,6 +61,7 @@ export interface AgentFrontmatter {
 export type RoleSource = "project-file" | "project-json" | "global-file" | "global-json" | "package-default";
 
 export interface RoleDefinition extends AgentFrontmatter {
+  backend?: CliBackend;
   name: RoleName;
   prompt: string;
   enabled: boolean;
@@ -236,11 +243,41 @@ function integer(value: unknown, field: string, min: number, max: number): numbe
   return value;
 }
 
+function parseBackend(value: unknown, field: string): CliBackend {
+  const input = record(value, field);
+  for (const key of Object.keys(input)) {
+    if (!["type", "preset", "command", "args", "model", "timeoutMs"].includes(key)) {
+      throw new Error(`unknown backend field: ${field}.${key}`);
+    }
+  }
+  const type = choice(input.type, ["cli"] as const, `${field}.type`);
+  const common = {
+    type,
+    ...(input.model !== undefined && { model: stringValue(input.model, `${field}.model`) }),
+    ...(input.timeoutMs !== undefined && { timeoutMs: integer(input.timeoutMs, `${field}.timeoutMs`, 1, 2_147_483_647) }),
+  };
+  const args = input.args ?? [];
+  if (input.args === null || !Array.isArray(args) || !args.every(arg => typeof arg === "string")) {
+    throw new Error(`${field}.args must be an array of strings`);
+  }
+  if (input.preset !== undefined) {
+    const preset = choice(input.preset, ["agy"] as const, `${field}.preset`);
+    if (input.command !== undefined) throw new Error(`${field}.command conflicts with preset`);
+    return { ...common, preset, ...(input.args !== undefined && { args }) };
+  }
+  const command = stringValue(input.command, `${field}.command`);
+  if (!args.some(arg => arg.includes("{prompt}"))) throw new Error(`${field}.args must include {prompt}`);
+  return { ...common, command, args };
+}
+
 function parseRole(value: unknown, name: string): RoleOverride {
   const role: RoleOverride = {};
   for (const [key, entry] of Object.entries(record(value, `roles.${name}`))) {
     const field = `roles.${name}.${key}`;
     switch (key) {
+      case "backend":
+        role.backend = parseBackend(entry, field);
+        break;
       case "enabled":
         if (typeof entry !== "boolean") throw new Error(`${field} must be a boolean`);
         role.enabled = entry;
@@ -464,6 +501,12 @@ export async function resolveConfig(opts: {
     }
     // Activation belongs to Team config even when a file owns the Role definition.
     role.enabled = projectRole?.enabled ?? globalRole?.enabled ?? true;
+    const backend = projectRole?.backend ?? globalRole?.backend;
+    if (backend) {
+      role.backend = backend;
+      const model = projectRole?.model ?? globalRole?.model ?? role.model;
+      role.model = backend.model ?? (model?.includes("/") ? undefined : model);
+    }
     roles[name] = role;
   }
 

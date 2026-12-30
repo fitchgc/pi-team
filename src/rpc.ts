@@ -54,7 +54,7 @@ export interface AgentCost {
 }
 
 export interface RpcClientLike {
-  readonly backend: "herbertgao" | "official";
+  readonly backend: "herbertgao" | "official" | "cli";
   ensureProtocol(): Promise<ProtocolInfo>;
   hasFeature(name: string): boolean;
   spawn(type: string, prompt: string, options?: SpawnOptions): Promise<{ id: string }>;

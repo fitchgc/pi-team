@@ -64,6 +64,14 @@ test("role table lists effective definitions in order and identifies each proble
   assert.ok(!text.includes("All roles resolve."));
 });
 
+test("CLI slugs do not trigger provider warnings", () => {
+  const effective = config();
+  effective.roles.qa.backend = { type: "cli", preset: "agy" };
+  const text = formatRolesTable(effective);
+  assert.match(text, /qa .*cli:agy/);
+  assert.doesNotMatch(text, /WARN: qa/);
+});
+
 test("enabled roles with full model IDs resolve without warnings", () => {
   const effective = config();
   effective.dispatcherModel = "llmapi/dispatcher";

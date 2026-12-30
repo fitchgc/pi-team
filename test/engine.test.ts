@@ -290,6 +290,23 @@ test("updateTaskFile reports the first ENOENT when neither path exists", async (
   });
 });
 
+test("CLI coder feeds the regular gate and RPC QA with partial costs", async context => {
+  const { deps, rpc, run, text } = await fixture(context);
+  const script = join(deps.cwd, "coder.cjs");
+  await writeFile(script, `if (!process.argv[2].startsWith("SYSTEM\\n\\nTask T-001:")) process.exit(1);
+    require("node:fs").writeSync(1, "CLI implementation");`);
+  deps.config.roles.coder.prompt = "SYSTEM";
+  deps.config.roles.coder.backend = { type: "cli", command: process.execPath, args: [script, "{prompt}"] };
+  deps.rpc.cost = async () => ({ costUsd: 1, inputTokens: 2, outputTokens: 3 });
+  rpc.results.set("agent-1", pass);
+  const result = await run();
+  assert.equal(result.status, "通过");
+  assert.equal(result.cost?.partial, true);
+  assert.equal(result.cost?.totalUsd, 1);
+  assert.deepEqual(rpc.calls.map(call => call.type), ["qa"]);
+  assert.match(await text(), /CLI implementation/);
+});
+
 test("a passing gate and QA complete the task", async (context) => {
   const { deps, path, boardDir, rpc, text } = await fixture(context);
   Object.assign(deps.config.roles.qa, { model: "qa-model", maxTurns: 8, thinking: "low" });
@@ -382,6 +399,20 @@ test("the gate uses the current command and shares its budget with QA", async (c
   assert.equal(result.escalated, true);
   assert.equal(result.qaEvidence, "unparseable reply");
   assert.match(await text(), /- 打回原因：QA returned no parseable verdict/);
+});
+
+test("stop finds the active CLI even when invoked with a new RPC client", { timeout: 5000 }, async context => {
+  const { deps, boardDir, run, text } = await fixture(context);
+  deps.config.roles.coder.backend = {
+    type: "cli", command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)", "{prompt}"], timeoutMs: 3000,
+  };
+  const pending = assert.rejects(run(), /no active run lock/);
+  while (!(await readRunLock(boardDir))?.currentAgentId) await new Promise(resolve => setTimeout(resolve, 10));
+  const other = new FakeRpc();
+  assert.equal((await stopRun({ ...deps, rpc: other as unknown as RpcClient })).stopped, true);
+  await pending;
+  assert.deepEqual(other.stopped, []);
+  assert.match(await text(), /stopped by \/team stop/);
 });
 
 test("stop marks the active task interrupted and is idempotent", async (context) => {

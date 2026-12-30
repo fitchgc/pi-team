@@ -20,7 +20,8 @@ export function formatRolesTable(config: ResolvedConfig): string {
       `tools:${def.tools.length}`,
       `turns:${def.maxTurns ?? "-"}`,
     ];
-    if (def.model !== undefined && !/^[^/\s]+\/\S+$/.test(def.model)) {
+    if (def.backend) columns.push(`cli:${def.backend.preset ?? def.backend.command}`);
+    if (!def.backend && def.model !== undefined && !/^[^/\s]+\/\S+$/.test(def.model)) {
       warnings.push(
         `WARN: ${role} model '${def.model}' is not a provider/modelId; the agent will inherit the parent model`,
       );

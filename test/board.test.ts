@@ -21,6 +21,7 @@ async function fixture(context: TestContext) {
     async spawn(name: string, prompt: string, options: SpawnOptions) {
       assert.notEqual(options.cwd, boardDir);
       assert.equal(options.inheritContext, false);
+      assert.notEqual(options.model, "cli-slug");
       assert.match(prompt, /需求\nfeature/);
       assert.match(prompt, /验收标准\ncriteria/);
       assert.match(prompt, /(?:实现记录|diff 摘要)\npatch/);
@@ -86,6 +87,15 @@ test("eval replays only completed verdicts without leaking originals, and report
   await evaluate(deps, 1);
   assert.equal(calls.length, 6);
   assert.equal((await readdir(boardDir)).filter(name => name.startsWith("eval-")).length, 1);
+});
+
+test("eval keeps replay on RPC without passing a CLI slug", async context => {
+  const { deps, put, calls } = await fixture(context);
+  deps.config.roles.qa.backend = { type: "cli", preset: "agy" };
+  deps.config.roles.qa.model = "cli-slug";
+  await put(1, "通过", `${fields}\n${qa}`);
+  await evaluate(deps);
+  assert.deepEqual(calls, ["qa", "reviewer"]);
 });
 
 test("eval rejects invalid counts and names missing fields before spending", async context => {

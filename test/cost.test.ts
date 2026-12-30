@@ -34,7 +34,7 @@ function completed(id: string, type: string, result: string): SubagentInfo {
 
 class FakeRpc {
   readonly roles: string[] = [];
-  constructor(readonly backend: RpcClientLike["backend"] = "herbertgao") {}
+  constructor(readonly backend: ResolvedConfig["subagents"] = "herbertgao") {}
   async ensureProtocol() { return { version: this.backend === "official" ? 1 : 2, features: [] }; }
   async spawn(type: string) { return { id: String(this.roles.push(type)) }; }
   async waitForCompletion(id: string) {
