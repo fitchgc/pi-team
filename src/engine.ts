@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { parseAgentFile, type ResolvedConfig } from "./config.js";
+import { isCliBackendEnabled, parseAgentFile, type ResolvedConfig } from "./config.js";
 import { taskBudget } from "./budget.js";
 import { runGate, type GateResult } from "./gate.js";
 import { realGit, mergeTicket, type Git } from "./git.js";
@@ -463,7 +463,7 @@ export async function runSmallFlow(
         ...(role.thinking !== undefined && { thinkingLevel: role.thinking }),
       });
       agentsSpawned++;
-      usedCli ||= Boolean(role.backend);
+      usedCli ||= isCliBackendEnabled(role.backend);
       if (name === "coder") rounds++;
       try {
         emit(name, name);
@@ -473,7 +473,7 @@ export async function runSmallFlow(
         throw error;
       }
       signal?.throwIfAborted();
-      const info = await waitForAgent(deps, id, { timeoutMs: role.backend?.timeoutMs ?? agentTimeoutMs, signal }, {
+      const info = await waitForAgent(deps, id, { timeoutMs: isCliBackendEnabled(role.backend) ? role.backend!.timeoutMs ?? agentTimeoutMs : agentTimeoutMs, signal }, {
         runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
       });
       await recordCost(rpc, runCosts, name, info.id, deps.onAgentCost);
@@ -733,7 +733,7 @@ export async function runBigFlow(
       if (name === "coder" && !ticketId && task.parallel && role.isolation === "worktree") {
         type = "pi-team-coder-main";
         const alias = await readFile(join(deps.cwd, ".pi", "agents", `${type}.md`), "utf8").catch(() => "");
-        if (!role.backend && (!alias || parseAgentFile(alias).frontmatter.isolation !== undefined)) {
+        if (!isCliBackendEnabled(role.backend) && (!alias || parseAgentFile(alias).frontmatter.isolation !== undefined)) {
           throw new Error("main-checkout coder unavailable; run /team init to generate pi-team-coder-main.md");
         }
       }
@@ -745,7 +745,7 @@ export async function runBigFlow(
         ...(role.thinking !== undefined && { thinkingLevel: role.thinking }),
       });
       agentsSpawned++;
-      usedCli ||= Boolean(role.backend);
+      usedCli ||= isCliBackendEnabled(role.backend);
       if (name === "coder") rounds++;
       try {
         if (ticketId) {
@@ -766,7 +766,7 @@ export async function runBigFlow(
         throw error;
       }
       signal?.throwIfAborted();
-      const info = await waitForAgent(deps, id, { timeoutMs: role.backend?.timeoutMs ?? agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) }, {
+      const info = await waitForAgent(deps, id, { timeoutMs: isCliBackendEnabled(role.backend) ? role.backend!.timeoutMs ?? agentTimeoutMs : agentTimeoutMs, signal: waitSignal, ...(ticketId && { settled: true }) }, {
         runId, taskId: task.id, stage: name, activeRole: name, rounds, fixRoundsUsed, fixBudget: config.fixBudget,
         get queued() { return queued || undefined; },
       });

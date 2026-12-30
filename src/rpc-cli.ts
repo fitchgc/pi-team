@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CliBackend, ResolvedConfig, RoleName } from "./config.js";
+import { isCliBackendEnabled, type CliBackend, type ResolvedConfig, type RoleName } from "./config.js";
 import { runCommand } from "./gate.js";
 import { realGit } from "./git.js";
 import { RpcError, type RpcClientLike, type SpawnOptions, type SubagentInfo } from "./rpc.js";
@@ -159,14 +159,14 @@ export class CliRpcClient implements RpcClientLike {
 }
 
 export function routeRoles(base: RpcClientLike, roles: Roles, cwd: string, timeoutMs: number): RpcClientLike {
-  if (!Object.values(roles).some(role => role.backend)) return base;
+  if (!Object.values(roles).some(role => isCliBackendEnabled(role.backend))) return base;
   const cli = new CliRpcClient(roles, cwd, timeoutMs);
   const owner = (id: string): RpcClientLike => cli.owns(id) ? cli : base;
   return {
     backend: base.backend,
     ensureProtocol: () => base.ensureProtocol(),
     hasFeature: name => base.hasFeature(name),
-    spawn: (type, prompt, options) => (roleFor(roles, type)?.backend ? cli : base).spawn(type, prompt, options),
+    spawn: (type, prompt, options) => (isCliBackendEnabled(roleFor(roles, type)?.backend) ? cli : base).spawn(type, prompt, options),
     waitForCompletion: (id, opts) => owner(id).waitForCompletion(id, opts),
     get: id => owner(id).get(id),
     stop: (id, timeout) => owner(id).stop(id, timeout),

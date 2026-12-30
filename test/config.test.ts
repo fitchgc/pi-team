@@ -45,9 +45,24 @@ test("CLI config requires a preset or a command with a prompt argument", () => {
   for (const backend of [null, {}, { type: "cli" }, { ...custom, type: "rpc" }, { ...custom, preset: "agy" },
     { type: "cli", preset: "other" }, { ...custom, args: null }, { ...custom, args: [1] }, { ...custom, args: [] },
     { ...custom, command: " " }, { ...custom, model: "" }, { ...custom, timeoutMs: 0 }, { ...custom, timeoutMs: 1.5 },
+    { ...custom, enabled: "false" },
     { ...custom, timeoutMs: 2 ** 31 }, { ...custom, typo: true }]) {
     assert.throws(() => parse(backend), /roles.coder.backend/);
   }
+});
+
+test("disabled CLI backend preserves the Pi model while enabled and omitted stay unchanged", async context => {
+  const { put, opts, resolve } = await fixture(context);
+  const path = join(opts.projectDir, ".pi", "team.json");
+  await put(path, JSON.stringify({ roles: {
+    planner: { backend: { type: "cli", preset: "agy" } },
+    coder: { backend: { type: "cli", preset: "agy", enabled: false } },
+  } }));
+  const roles = (await resolve()).roles;
+  assert.deepEqual(roles.planner.backend, { type: "cli", preset: "agy" });
+  assert.equal(roles.planner.model, undefined);
+  assert.deepEqual(roles.coder.backend, { type: "cli", preset: "agy", enabled: false });
+  assert.equal(roles.coder.model, "llmapi/gpt-6.2-astra");
 });
 
 test("budget resolves default warnings and validates thresholds", async context => {

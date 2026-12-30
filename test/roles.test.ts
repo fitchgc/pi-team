@@ -72,6 +72,13 @@ test("CLI slugs do not trigger provider warnings", () => {
   assert.doesNotMatch(text, /WARN: qa/);
 });
 
+test("roles table shows disabled CLI state", () => {
+  const effective = config();
+  effective.roles.qa.backend = { type: "cli", preset: "agy", enabled: false };
+  const text = formatRolesTable(effective);
+  assert.match(text, /qa .*cli:agy \(disabled\)/);
+});
+
 test("enabled roles with full model IDs resolve without warnings", () => {
   const effective = config();
   effective.dispatcherModel = "llmapi/dispatcher";

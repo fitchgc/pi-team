@@ -66,6 +66,8 @@ Run `agy` interactively once to sign in, then set the coder's backend in `.pi/te
 }
 ```
 
+Set `backend.enabled` to `false` to keep the CLI config visible while routing that role through the normal subagents backend.
+
 Other roles still use the configured subagents backend. Routing applies even when a project agent file supplies the role prompt. The CLI receives that prompt followed by the task in a single argument (100 KiB combined UTF-8 limit). `/team eval` continues to use subagents.
 
 - The `agy` preset requests JSON and sets `--print-timeout` in whole seconds rounded up. Without `timeoutMs`, the engine's four-hour limit applies. Set `backend.model` or the role's `model` to an agy slug; inherited Pi `provider/modelId` values are not forwarded.

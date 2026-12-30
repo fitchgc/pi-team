@@ -104,3 +104,14 @@ test("no CLI roles returns the unmodified backend", async context => {
   const base = {} as RpcClientLike;
   assert.equal(routeRoles(base, roles, cwd, 1000), base);
 });
+
+test("disabled CLI roles route to the normal subagents backend", async context => {
+  const { roles, cwd } = await fixture(context, "");
+  roles.coder.backend = { type: "cli", preset: "agy", enabled: false };
+  const base = {
+    backend: "herbertgao" as const,
+    spawn: async () => ({ id: "base" }),
+  } as unknown as RpcClientLike;
+  const rpc = routeRoles(base, roles, cwd, 10_000);
+  assert.deepEqual(await rpc.spawn("coder", "task"), { id: "base" });
+});

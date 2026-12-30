@@ -11,7 +11,7 @@ export const THINKING_LEVELS: readonly ThinkingLevel[] = [
   "off", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
 
-export type CliBackend = { type: "cli"; model?: string; timeoutMs?: number } & (
+export type CliBackend = { type: "cli"; enabled?: boolean; model?: string; timeoutMs?: number } & (
   | { preset: "agy"; args?: string[] }
   | { preset?: undefined; command: string; args: string[] }
 );
@@ -67,6 +67,10 @@ export interface RoleDefinition extends AgentFrontmatter {
   enabled: boolean;
   source: RoleSource;
   jsonIgnored: boolean;
+}
+
+export function isCliBackendEnabled(backend?: CliBackend): boolean {
+  return backend !== undefined && backend.enabled !== false;
 }
 
 export interface ResolvedConfig {
@@ -246,13 +250,17 @@ function integer(value: unknown, field: string, min: number, max: number): numbe
 function parseBackend(value: unknown, field: string): CliBackend {
   const input = record(value, field);
   for (const key of Object.keys(input)) {
-    if (!["type", "preset", "command", "args", "model", "timeoutMs"].includes(key)) {
+    if (!["type", "preset", "command", "args", "model", "timeoutMs", "enabled"].includes(key)) {
       throw new Error(`unknown backend field: ${field}.${key}`);
     }
   }
   const type = choice(input.type, ["cli"] as const, `${field}.type`);
   const common = {
     type,
+    ...(input.enabled !== undefined && (() => {
+      if (typeof input.enabled !== "boolean") throw new Error(`${field}.enabled must be a boolean`);
+      return { enabled: input.enabled };
+    })()),
     ...(input.model !== undefined && { model: stringValue(input.model, `${field}.model`) }),
     ...(input.timeoutMs !== undefined && { timeoutMs: integer(input.timeoutMs, `${field}.timeoutMs`, 1, 2_147_483_647) }),
   };
@@ -505,7 +513,9 @@ export async function resolveConfig(opts: {
     if (backend) {
       role.backend = backend;
       const model = projectRole?.model ?? globalRole?.model ?? role.model;
-      role.model = backend.model ?? (model?.includes("/") ? undefined : model);
+      role.model = isCliBackendEnabled(backend)
+        ? backend.model ?? (model?.includes("/") ? undefined : model)
+        : model;
     }
     roles[name] = role;
   }
