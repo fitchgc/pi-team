@@ -41,10 +41,10 @@ function getArgumentCompletions(argumentPrefix: string) {
   return /\s/.test(prefix) ? null : completions.filter(item => item.value.startsWith(prefix));
 }
 
-function sendReport(pi: ExtensionAPI, mode: ExtensionCommandContext["mode"], text: string): void {
+export function sendReport(pi: ExtensionAPI, mode: ExtensionCommandContext["mode"], text: string): void {
   deliverReport(mode, text, content => {
     try {
-      pi.sendMessage({ customType: "pi-team", content, display: true }, { deliverAs: "nextTurn" });
+      pi.sendMessage({ customType: "pi-team", content, display: true }, { triggerTurn: false });
     } catch {
       return;
     }
